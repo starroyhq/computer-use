@@ -33,9 +33,10 @@ computer-use setup --profile default
 computer-use preflight --profile default
 ```
 
-After local approval and pairing, use the App CLI through the same launcher:
+On Apps with `connect`, the same profile reuses its connection across conversations. First pairing asks once in the App. Run the App CLI through the same launcher:
 
 ```sh
+computer-use connect --profile default --name "My Agent"
 computer-use doctor --profile default
 computer-use targets --profile default
 computer-use instructions

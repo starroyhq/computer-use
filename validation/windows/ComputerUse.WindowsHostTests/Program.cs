@@ -70,6 +70,7 @@ internal static class Program
         {
             RunCheck(nameof(CheckStartupState), CheckStartupState);
             RunCheck(nameof(CheckStartupLifecycle), CheckStartupLifecycle);
+            RunCheck(nameof(CheckCloseToTray), CheckCloseToTray);
             RunCheck(nameof(CheckFaultRecovery), CheckFaultRecovery);
         }
         else Console.WriteLine("TARGETED: --clients-only skips startup-state/startup-lifecycle/fault-recovery suites; it does not replace a full harness run");
@@ -325,6 +326,55 @@ internal static class Program
     private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendMessage(nint window, uint message, nint wParam, nint lParam);
+
+    private static void CheckCloseToTray()
+    {
+        const uint WM_CLOSE = 0x0010, WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016, WM_SYSCOMMAND = 0x0112;
+        const int SC_CLOSE = 0xF060;
+        var data = Path.Combine(Path.GetTempPath(), "cu-close-to-tray-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var host = new HostApplication(dataDirectory: data);
+            Pump();
+            var window = (SettingsForm)Field(host, "_window")!;
+            var tray = (NotifyIcon)Field(host, "_tray")!;
+            var store = new HostStartupStore(data);
+            var ready = store.Read();
+            var starts = HostRuntime.StartCount;
+            var disposals = HostRuntime.DisposeCount;
+            var handle = window.Handle;
+            var exits = 0;
+            host.ThreadExit += (_, _) => exits++;
+            Check(ready is { State: "ready" } && host.IsRunning, "tray fixture starts ready");
+
+            // Target only this fixture HWND; no system-wide logoff or shutdown.
+            Check(SendMessage(handle, WM_QUERYENDSESSION, 0, 0) != 0, "the host permits Windows to end the session");
+            SendMessage(handle, WM_ENDSESSION, 0, 0);
+            Check(window.Visible && host.IsRunning && store.Read() == ready, "a cancelled logoff leaves the service running");
+            foreach (var (message, argument) in new[] { (WM_CLOSE, 0), (WM_SYSCOMMAND, SC_CLOSE) })
+            {
+                SendMessage(handle, message, argument, 0);
+                Pump();
+                Check(!window.Visible && window.IsHandleCreated && window.Handle == handle && tray.Visible,
+                    "closing Settings keeps the window and tray available");
+                Check(exits == 0 && host.IsRunning && store.Read() == ready
+                    && HostRuntime.StartCount == starts && HostRuntime.DisposeCount == disposals,
+                    "closing Settings preserves the original runtime and published pipe");
+                tray.ContextMenuStrip!.Items[0].PerformClick();
+                Pump();
+                Check(window.Visible && window.Handle == handle, "the tray reopens the same settings window");
+            }
+
+            SendMessage(handle, WM_QUERYENDSESSION, 0, 0);
+            SendMessage(handle, WM_ENDSESSION, 1, 0);
+            Check(!host.IsRunning && window.IsDisposed && exits == 1 && HostRuntime.DisposeCount == disposals + 1
+                && store.Read() is { State: "exited" }, "confirmed session end retires the worker and exits the tray context");
+        }
+        finally { Directory.Delete(data, recursive: true); }
+        Console.WriteLine("PASS: Windows settings close to tray, reopen and session end");
+    }
 
     private static void CheckStartupState()
     {
@@ -496,6 +546,10 @@ internal static class Program
                         "manual, background/login/update and existing-window opens preserve the user block without starting a worker");
                     Check(ControlField<Button>(window, "_pause").Enabled == pause
                         && ControlField<Button>(window, "_restart").Enabled, "persisted block exposes the appropriate local recovery controls");
+                    window.Close();
+                    Check(!window.Visible && !window.IsDisposed && HostRuntime.StartCount == starts
+                        && HostStartup.BlockingCode(new HostStartupStore(data).Read(), sameLiveProcess: false) == (pause ? "paused" : "stopped"),
+                        "closing Settings leaves a paused or stopped host in the tray");
                     Invoke(reopened, "ExitAsync").GetAwaiter().GetResult();
                     Console.WriteLine($"CHECK: startup lifecycle {context}: reopen showWindow={showWindow} complete");
                 }
@@ -820,6 +874,21 @@ internal static class Program
                     "approving an agent grant request sends the correlated grant command and waits for confirmation");
                 Finish(host, grantId, true);
                 Check(Status(host) == L10n.T(Msg.StatusApproved), "runtime confirmation completes the agent grant request");
+                var taskId = Guid.NewGuid().ToString();
+                Event(host, new
+                {
+                    @event = "grant_request", requestId = taskId, clientId = "task-client", name = "Task agent",
+                    allApps = true, appIds = Array.Empty<string>(), requestedAppId = @"win32:c:\tasks\editor.exe"
+                });
+                dialog = Dialog(host)!;
+                Check(dialog.ExplanationText.Contains(L10n.T(Msg.ApprovalGrantCurrent) + "\n" + L10n.T(Msg.ClientsAllApps))
+                    && dialog.ExplanationText.Contains(L10n.T(Msg.ApprovalTarget) + "\n" + @"c:\tasks\editor.exe")
+                    && dialog.AcceptButton == dialog.DenyButton && dialog.CancelButton == dialog.DenyButton,
+                    "task confirmation identifies the requested app and existing desktop grant, with denial as default");
+                ClickAllow(host);
+                Check(HostRuntime.Commands.Last() == "grant_allow:task-client" && HostRuntime.RequestIds.Last() == taskId,
+                    "task approval is bound to the specific pending request");
+                Finish(host, taskId, true);
                 var denied = Guid.NewGuid().ToString();
                 Event(host, Grant(denied));
                 Dialog(host)!.Close();
@@ -867,9 +936,10 @@ internal static class Program
         var pane = window.ClientPane;
         Check(pane.DisplayedClientIds.SequenceEqual(new[] { "a", "b", "c", "d" }),
             "client cards show every paired client with stable identity");
-        Check(pane.CardFor("a")!.IdLabel.Text.Contains("a"), "cards expose the same short ID the agent sees");
+        Check(!pane.CardFor("a")!.IdLabel.Visible, "client IDs stay in advanced details");
         pane.CardFor("a")!.AdvancedButton.PerformClick(); Pump();
-        Check(pane.CardFor("a")!.ScopeLabel.Text.Contains(@"c:\apps\fixture&tool.exe")
+        Check(pane.CardFor("a")!.IdLabel.Visible && pane.CardFor("a")!.IdLabel.Text.Contains("a")
+            && pane.CardFor("a")!.ScopeLabel.Text.Contains(@"c:\apps\fixture&tool.exe")
             && !pane.CardFor("a")!.ScopeLabel.Text.Contains("win32:") && !pane.CardFor("a")!.ScopeLabel.UseMnemonic,
             "advanced application paths show ampersands literally without internal prefixes");
         Check(pane.CardFor("b") is not null, "older runtimes without grant fields still list the client");
@@ -879,6 +949,27 @@ internal static class Program
             && !pane.CardFor("c")!.GrantButton.Visible, "complete grant is status text rather than a disabled primary action");
         Check(!pane.CardFor("d")!.GrantButton.Visible, "browser-only cards cannot expand into desktop clients");
         clients[2] = new { id = "c", name = "All apps", appIds = Array.Empty<string>(), allApps = false, browser = false, foreground = true };
+        Event(host, new { @event = "clients", clients });
+        Event(host, new { @event = "clients", clients = new object[]
+        {
+            new { id = "inactive", name = "Nonlocal fixture", appIds = new[] { @"win32:c:\other.exe" }, profiles = Array.Empty<string>() },
+            new { id = "unknown", name = "Legacy fixture" },
+            new { id = "older", name = "Local fixture", profiles = new[] { "older-profile" }, lastUsedAt = 1796100000000L },
+            new { id = "newer", name = "Local fixture", profiles = new[] { "primary-profile", "alias-profile" }, lastUsedAt = 1796200000000L }
+        } });
+        Check(pane.DisplayedClientIds.SequenceEqual(new[] { "newer", "older", "unknown" })
+            && pane.CardFor("newer")!.ProfilesLabel.Text.Contains("primary-profile, alias-profile")
+            && !pane.CardFor("unknown")!.ProfilesLabel.Visible, "recent local profiles lead and unknown locality stays visible");
+        pane.OtherClientsButton.PerformClick(); Pump();
+        Check(pane.DisplayedClientIds.Last() == "inactive", "disclosure reveals local-profile-less clients");
+        pane.OtherClientsButton.PerformClick(); Pump();
+        pane.SearchField.Text = "alias-profile"; Pump();
+        Check(pane.DisplayedClientIds.SequenceEqual(new[] { "newer" }), "search includes each local profile alias");
+        pane.SearchField.Text = "nonlocal"; Pump();
+        Check(pane.DisplayedClientIds.SequenceEqual(new[] { "inactive" })
+            && pane.CardFor("inactive")!.GrantButton.Enabled, "search finds actionable connections in the collapsed group");
+        pane.SearchField.Clear(); Pump();
+        Check(pane.CardFor("inactive") is null, "clearing search preserves the grouped disclosure state");
         Event(host, new { @event = "clients", clients });
         pane.CardFor("c")!.AdvancedButton.PerformClick(); Pump();
         Check(!pane.CardFor("c")!.ScopeLabel.Text.Contains(L10n.T(Msg.ClientsAllApps)), "scope-only changes refresh the matching client card");
@@ -1055,7 +1146,8 @@ internal static class Program
                     Clients = [Scoped(originalPaths), new(secondId, "Secondary Desktop", [@"win32:c:\second.exe"], false, false, true),
                         new("card-complete", "Complete", [], true, false, true),
                         new("card-browser", "Browser only", [], false, true, false),
-                        new("card-foreground", "Legacy foreground", [], true, false, false)]
+                        new("card-foreground", "Legacy foreground", [], true, false, false),
+                        new("other-card", "Ungroup fixture", [@"win32:c:\fixture.exe"], false, false, false, [])]
                 };
                 var allowGrant = false;
                 var allowRevoke = false;
@@ -1086,8 +1178,15 @@ internal static class Program
                     "complete desktop permission is status text");
                 Check(!Card("card-browser").GrantButton.Visible && Card("card-foreground").GrantButton.Enabled,
                     "browser-only stays isolated while old all-app clients can add foreground permission");
-                Check(Card().IdLabel.Text.Contains(scopedId[..8]) && !Card().Expanded,
-                    "client identity is visible and advanced starts collapsed");
+                Check(!Card().IdLabel.Visible && Card().BadgeLabel.Text.Contains("桌面 程序.exe") && !Card().Expanded,
+                    "the collapsed card shows the scoped app and keeps machine IDs in details");
+                host.States["other-card"] = ClientGrantState.Pending; window.RefreshAll(); Pump();
+                Check(pane.CardFor("other-card") is null && !Card().GrantButton.Enabled && !pane.FallbackFeedback.Visible,
+                    "a grant pending in the collapsed group still blocks duplicate upgrades without moving its feedback");
+                pane.SearchField.Text = "Ungroup fixture"; Pump();
+                Check(Card("other-card").FeedbackLabel.Text == L10n.T(Msg.ClientsGrantPending),
+                    "search reveals the grouped owner of pending feedback");
+                pane.SearchField.Clear(); host.States.Clear(); window.RefreshAll(); Pump();
                 Card().GrantButton.PerformClick(); Pump();
                 Check(grantConfirmations == 1 && host.Grants.Count == 0, "cancelled card confirmation sends no grant");
                 allowGrant = true;
@@ -1115,7 +1214,8 @@ internal static class Program
 
                 Card().AdvancedButton.PerformClick(); Pump();
                 var shortHeight = Card().Height;
-                Check(Card().Expanded && Card().ScopeLabel.Text.Contains(@"c:\研发 & tools\桌面 程序.exe")
+                Check(Card().Expanded && Card().IdLabel.Visible && Card().IdLabel.Text.Contains(scopedId[..8])
+                    && Card().ScopeLabel.Text.Contains(@"c:\研发 & tools\桌面 程序.exe")
                     && !Card().ScopeLabel.UseMnemonic, "advanced scope renders Unicode, spaces and ampersands literally");
                 foreach (var query in new[] { "研发 agent", scopedId, scopedId[..8], "研发 & tools" })
                 {
@@ -1573,7 +1673,7 @@ internal static class Program
         Check(SettingsForm.CliCommand(@"C:\O'Brien\$tools`") ==
             @"& 'C:\O''Brien\$tools`\bin\node.exe' 'C:\O''Brien\$tools`\runtime\cli.js'",
             "copied PowerShell commands preserve apostrophes, dollar signs and backticks in installation paths");
-        Check(pair.StartsWith(SettingsForm.CliCommand(@"C:\Portable") + " pair ", StringComparison.Ordinal)
+        Check(pair.StartsWith(SettingsForm.CliCommand(@"C:\Portable") + " connect ", StringComparison.Ordinal)
             && pair.Contains("--name", StringComparison.Ordinal) && !pair.Contains("--app", StringComparison.Ordinal)
             && pair.EndsWith("--profile 'default'", StringComparison.Ordinal),
             "pairing and stdio share the default profile and bundled CLI without restricting applications");
@@ -1831,9 +1931,10 @@ internal static class Program
                     var cardHost = new ClientCardHost(host)
                     {
                         Clients = [new(id, "研发 Agent & Desktop", Enumerable.Range(1, 9).Select(index =>
-                            @"win32:c:\Program Files\研发 & tools\" + new string('a', 160) + $@"\Application {index}.exe").ToArray(), false, true, false),
-                            new("screen-card-other", "Other desktop client", [@"win32:c:\Other App\application.exe"], false, false, true),
-                            new("screen-card-complete", "Complete desktop client", [], true, false, true),
+                            @"win32:c:\Program Files\研发 & tools\" + new string('a', 160) + $@"\Application {index}.exe").ToArray(),
+                            false, true, false, ["work"], 1796200000000L),
+                            new("screen-card-other", "Other desktop client", [@"win32:c:\Other App\application.exe"], false, false, true, []),
+                            new("screen-card-complete", "Complete desktop client", [], true, false, true, ["home"], 1796100000000L),
                             new("screen-card-browser", "Browser-only client", [], false, true, false)]
                     };
                     using var window = new SettingsForm(cardHost);

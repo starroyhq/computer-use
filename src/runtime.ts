@@ -5,6 +5,7 @@ import {
   CuError,
   errorResult,
   hasPixels,
+  MAX_WINDOW_CANDIDATES,
   type Backend,
   type Authorization,
   type BackendObservation,
@@ -23,6 +24,7 @@ import {
 } from './contracts.js';
 import { descriptions, pairSchema, schemas, type Method } from './schema.js';
 import { ActionStore, ClientStore, hash, privateDirectory, type ActionRecord } from './storage.js';
+import { ClientDirectory } from './client-directory.js';
 import { canonicalAppId } from './app-identity.js';
 
 type Session = {
@@ -61,7 +63,7 @@ type ObserveRequest = {
 // 快照被移除的原因，只用于给出更明确的错误信息；按会话记录，不向其他会话透露。
 type RetireReason = 'replaced' | 'consumed' | 'expired' | 'closed';
 type Retired = { reason: RetireReason; sessionId: string; at: number };
-type PendingGrant = { clientId: string; resolve: (approved: boolean) => void };
+type PendingGrant = { clientId: string; resolve: (approved: boolean) => void; error?: unknown };
 // waitFor 的结果：满足条件的那次观察，以及（文字条件时）从它识别出的文字。
 type Found = { observation: BackendObservation; text?: TextLine[] | undefined };
 type PublicElement = {
@@ -102,6 +104,8 @@ const OBSERVE_MS = 30_000;
 // act 连同动作后观察的整体响应上限，低于传输层约 65 秒的超时。剩余时间不足时不再观察。
 const ACT_RESPONSE_MS = 60_000;
 const MIN_OBSERVE_MS = 1_000;
+// 优先完成请求的观察；可选的新窗口查询最多再占用这段时间。
+const WINDOW_LOOKUP_MS = 1_500;
 // 观察结果中单个元素值的长度上限；条件判断仍使用后端读到的完整值。
 const VALUE_LIMIT = 2_000;
 const FULL: PublishOptions = { screenshot: true, elements: true };
@@ -114,6 +118,7 @@ const RETIRED_MS = 10 * 60_000;
 // 文字条件每轮要截图并识别，轮询间隔放宽，避免持续占用 CPU。
 const TEXT_POLL_MS = 500;
 const GRANT_REQUEST_FEATURE = 'grant_request';
+const GRANT_CONTEXT_FEATURE = 'grant_request_context';
 
 function truncate(text: string, limit: number): string {
   if (text.length <= limit) return text;
@@ -221,6 +226,10 @@ export class Runtime implements RpcService {
   private readonly controlReady = new Map<number, () => void>();
   private readonly retired = new Map<string, Retired>();
   private readonly grantRequests = new Map<string, PendingGrant>();
+  private readonly grantDecisions = new Map<string, Promise<unknown>>();
+  private readonly directory?: ClientDirectory;
+  private refresh: Promise<void> | undefined;
+  private refreshTimer: NodeJS.Timeout | undefined;
   // 宿主声明支持的新功能；旧宿主不声明，相应事件就不发出。
   private hostFeatures = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -232,6 +241,7 @@ export class Runtime implements RpcService {
   constructor(
     private readonly options: {
       dataDir: string;
+      credentialsDir?: string;
       backends: Backend[];
       emit: (event: HostEvent) => void;
       now?: () => number;
@@ -243,6 +253,7 @@ export class Runtime implements RpcService {
     },
   ) {
     this.clients = new ClientStore(join(options.dataDir, 'clients.json'));
+    if (options.credentialsDir) this.directory = new ClientDirectory(options.dataDir, options.credentialsDir, this.clients.clients);
     this.actions = new ActionStore(options.dataDir, () => this.now());
   }
   private now(): number {
@@ -293,6 +304,7 @@ export class Runtime implements RpcService {
     await privateDirectory(this.options.dataDir);
     await this.clients.load();
     await this.actions.load();
+    await this.directory?.load();
     this.emitClients();
     this.reaper = setInterval(() => this.reap(), REAP_INTERVAL_MS);
     this.reaper.unref();
@@ -300,6 +312,8 @@ export class Runtime implements RpcService {
   // 过期会话和快照原本只在被访问时清理；定时回收避免长期运行时持有截图和执行租约。
   private reap(): void {
     const now = this.now();
+    this.refreshDirectory();
+    void this.directory?.flush();
     for (const [id, session] of this.sessions)
       if (session.expiresAt < now && ![...this.work.values()].some(w => w.sessionId === id)) this.removeSession(id);
     for (const [id, snapshot] of this.snapshots)
@@ -341,6 +355,17 @@ export class Runtime implements RpcService {
       foreground: client.grant.foreground === true,
     };
   }
+  private refreshDirectory(): void {
+    if (!this.directory || this.refresh || this.stopped) return;
+    this.refresh = this.directory
+      .refreshProfiles()
+      .then(changed => {
+        if (changed && !this.stopped) this.emitClients();
+      })
+      .finally(() => {
+        this.refresh = undefined;
+      });
+  }
   private emitClients(operation?: GrantOperation): void {
     this.options.emit({
       event: 'clients',
@@ -348,6 +373,7 @@ export class Runtime implements RpcService {
       clients: [...this.clients.clients.values()].map(({ id, name, grant }) => ({
         id,
         name,
+        ...this.directory?.metadata(id),
         appIds: [...grant.appIds],
         allApps: grant.allApps === true,
         browser: grant.browser,
@@ -384,7 +410,12 @@ export class Runtime implements RpcService {
         other.exclusive &&
         (other.expiresAt >= this.now() || [...this.work.values()].some(w => w.sessionId === other.id && w.started))
       ) {
-        throw new CuError('busy', 'Another session holds the desktop execution lease.');
+        throw new CuError(
+          'busy',
+          other.clientId === session.clientId
+            ? 'This client already holds an exclusive session. To switch from your current task’s window, finish its pending actions and call session_close before opening the next session.'
+            : 'Another session holds the desktop execution lease.',
+        );
       }
     }
   }
@@ -424,12 +455,17 @@ export class Runtime implements RpcService {
       case 'foreground_allow':
       case 'foreground_deny':
         break; // 前台权限已在配对时授予；保留命令以兼容旧宿主。
+      case 'grant_allow':
       case 'grant_all_apps': {
-        // 宿主对 Agent 发起的请求也用这条命令批准；requestId 不对应待处理请求时就是客户端页的按钮。
+        // 任务弹窗的批准只对仍在等待的请求有效。旧宿主和客户端页沿用 grant_all_apps。
         const pending = this.grantRequests.get(command.requestId);
         const answer = pending?.clientId === command.clientId ? pending : undefined;
+        if ((pending && !answer) || (command.command === 'grant_allow' && !answer)) break;
         try {
-          await this.clients.grantAllApps(command.clientId, () => !this.stopped);
+          await this.clients.grantAllApps(
+            command.clientId,
+            () => !this.stopped && (!answer || this.grantRequests.get(command.requestId) === answer),
+          );
           this.emitClients({ command: 'grant_all_apps', clientId: command.clientId, requestId: command.requestId, ok: true });
           answer?.resolve(true);
         } catch (error) {
@@ -440,7 +476,10 @@ export class Runtime implements RpcService {
             ok: false,
             error: errorResult(error),
           });
-          answer?.resolve(false);
+          if (answer) {
+            answer.error = error;
+            answer.resolve(false);
+          }
         }
         break;
       }
@@ -469,6 +508,7 @@ export class Runtime implements RpcService {
         break;
       case 'revoke': {
         const saved = this.clients.revoke(command.clientId);
+        this.directory?.forget(command.clientId);
         for (const request of this.grantRequests.values()) if (request.clientId === command.clientId) request.resolve(false);
         for (const session of this.sessions.values()) if (session.clientId === command.clientId) this.removeSession(session.id);
         await saved;
@@ -539,6 +579,12 @@ export class Runtime implements RpcService {
       if (!approved || this.stopped) throw new CuError('permission_denied', 'Pairing was denied or expired.');
       await this.clients.add(client, () => !this.stopped);
       this.emitClients();
+      // The CLI writes its local profile only after receiving this reply.
+      if (this.directory) {
+        clearTimeout(this.refreshTimer);
+        this.refreshTimer = setTimeout(() => this.refreshDirectory(), 500);
+        this.refreshTimer.unref();
+      }
       granted = true;
       return { clientId: client.id, token };
     } finally {
@@ -844,6 +890,8 @@ export class Runtime implements RpcService {
     work.promise = this.queue.then(async () => {
       let timer: NodeJS.Timeout | undefined;
       let verified: Found | undefined;
+      let newWindowIds: string[] | undefined;
+      let previousWindowIds: string[] | undefined;
       try {
         await work.admitted;
         if (controller.signal.aborted) throw new CuError('cancelled', 'Action cancelled before execution.');
@@ -888,7 +936,10 @@ export class Runtime implements RpcService {
           work.started = true;
         };
         const execution = await Promise.race([
-          backend.act(snapshot.observation, backendAction, session.mode, controller.signal, dispatched, { budgetMs: p.timeoutMs }),
+          backend.act(snapshot.observation, backendAction, session.mode, controller.signal, dispatched, {
+            budgetMs: p.timeoutMs,
+            ...(followUp && { detectWindowChanges: true }),
+          }),
           aborted,
         ]);
         clearTimeout(timer);
@@ -897,6 +948,8 @@ export class Runtime implements RpcService {
         record.state = 'executed';
         if (execution) {
           record.effect = execution.effect;
+          newWindowIds = execution.newWindowIds;
+          if (followUp) previousWindowIds = execution.previousWindowIds;
           if (execution.warning) record.warning = { ...execution.warning };
           if (execution.progress) record.progress = { ...execution.progress };
         }
@@ -943,10 +996,59 @@ export class Runtime implements RpcService {
       const result = this.publicRecord(record);
       // 结果不确定时不附带观察：Agent 必须先查询状态、有意识地检查目标，而不是顺着新截图继续操作。
       if (followUp && record.state !== 'unknown') Object.assign(result, await this.observeAfter(session, followUp, verified, startedAt));
+      // 动作后观察给异步弹窗留出出现的机会。候选只随本次回包返回，不写入日志。
+      const remaining = startedAt + ACT_RESPONSE_MS - this.now();
+      if ((newWindowIds?.length || previousWindowIds?.length) && remaining > 0 && this.canReportWindows(session)) {
+        const candidates = await this.windowCandidates(
+          session.target,
+          newWindowIds,
+          previousWindowIds,
+          Math.min(remaining, WINDOW_LOOKUP_MS),
+        );
+        if (this.canReportWindows(session)) {
+          if (candidates.length) result.newWindowCandidates = candidates;
+        } else if (result.observation) {
+          // 校验窗口期间授权或会话可能失效；此前取得的观察也不能再随回包发送。
+          delete result.observation;
+          result.observationError = { code: 'cancelled', message: 'Session or access changed before the observation could be returned.' };
+        }
+      }
       return result;
     });
     this.queue = work.promise.catch(() => {});
     return work.promise;
+  }
+  private canReportWindows(session: Session): boolean {
+    const grant = this.clients.clients.get(session.clientId)?.grant;
+    return (
+      !this.stopped &&
+      !this.paused &&
+      this.sessions.has(session.id) &&
+      session.expiresAt >= this.now() &&
+      session.target.kind === 'desktop' &&
+      session.target.pid !== undefined &&
+      (grant?.allApps === true || grant?.appIds.includes(session.target.appId) === true)
+    );
+  }
+  private async windowCandidates(
+    source: Target,
+    reported: string[] | undefined,
+    previous: string[] | undefined,
+    timeoutMs: number,
+  ): Promise<{ targetId: string }[]> {
+    // 只枚举来源应用；同时出现的同进程窗口仍只是候选，不能凭时间顺序推断父子关系。
+    const windows = await bounded(this.backend('desktop').targets({ appIds: [source.appId], browser: false }), timeoutMs).catch(() => []);
+    const siblings = windows.filter(t => t.kind === 'desktop' && t.appId === source.appId && t.pid === source.pid && t.id !== source.id);
+    const eligible = new Set(siblings.map(t => t.id));
+    const candidates = new Set(reported?.filter(id => eligible.has(id)));
+    const before = new Set(previous);
+    if (before.has(source.id)) {
+      for (const window of siblings) {
+        if (candidates.size >= MAX_WINDOW_CANDIDATES) break;
+        if (!window.offScreen && !before.has(window.id)) candidates.add(window.id);
+      }
+    }
+    return [...candidates].slice(0, MAX_WINDOW_CANDIDATES).map(targetId => ({ targetId }));
   }
   // 在动作的队列位置内观察，后面排队的动作不会插到动作与观察之间。观察失败不改变动作记录。
   private async observeAfter(
@@ -988,6 +1090,9 @@ export class Runtime implements RpcService {
     const name = method as Method;
     const parsed = schemas[name].safeParse(params ?? {});
     if (!parsed.success) throw new CuError('invalid_request', parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '));
+    if (this.directory && !this.paused && !this.stopped && ['targets', 'session_open', 'observe', 'act'].includes(name)) {
+      if (this.directory.markUsed(client.id, this.now())) this.emitClients();
+    }
     switch (name) {
       case 'capabilities':
         return {
@@ -997,7 +1102,7 @@ export class Runtime implements RpcService {
           methods: descriptions,
           desktop: {
             driver: 'cua-driver',
-            version: '0.47.8',
+            version: '0.71.1',
             coordinateSpace: 'snapshot-image-pixels',
             drag: 'two-endpoint straight gesture',
             scroll: 'direction + line/page units',
@@ -1018,6 +1123,7 @@ export class Runtime implements RpcService {
           },
           // 能否由 Agent 发起全应用授权请求（需要支持确认弹窗的宿主）。
           grantRequests: this.hostFeatures.has(GRANT_REQUEST_FEATURE),
+          grantRequestContext: this.hostFeatures.has(GRANT_REQUEST_FEATURE) && this.hostFeatures.has(GRANT_CONTEXT_FEATURE),
           sessionTtlMs: SESSION_TTL,
           snapshotTtlMs: SNAPSHOT_TTL,
           paused: this.paused,
@@ -1060,8 +1166,14 @@ export class Runtime implements RpcService {
         const text = reading ? (found.text ?? (await this.recognize(found.observation))) : undefined;
         return { state: 'verified', observation: this.publishObservation(session, found.observation, options, text) };
       }
-      case 'request_all_apps':
-        return this.requestAllApps(client);
+      case 'request_all_apps': {
+        const { requestedAppId } = schemas.request_all_apps.parse(parsed.data);
+        const app =
+          requestedAppId === undefined
+            ? undefined
+            : canonicalAppId(this.platform() === 'win32' ? requestedAppId.replace(/^win32:/, '') : requestedAppId, this.platform());
+        return this.requestAllApps(client, app);
+      }
       case 'action_status':
       case 'cancel': {
         const p = schemas.action_status.parse(parsed.data);
@@ -1084,7 +1196,7 @@ export class Runtime implements RpcService {
     return { id: client.id, shortId: client.id.slice(0, 8), name: client.name };
   }
   // Agent 发起、本机用户在弹窗里确认的全应用授权：与配对同一个信任模型，默认按钮是拒绝。
-  private async requestAllApps(client: Client): Promise<unknown> {
+  private async requestAllApps(client: Client, requestedAppId?: string): Promise<unknown> {
     if (this.stopped) throw new CuError('unavailable', 'Runtime stopped; restart it from the local app.');
     if (client.grant.allApps === true && client.grant.foreground === true && client.grant.appIds.length === 0)
       return { granted: true, alreadyGranted: true, authorization: this.authorization(client) };
@@ -1095,17 +1207,27 @@ export class Runtime implements RpcService {
         'unavailable',
         'This App version cannot show the request. Ask the user to choose Allow all apps for this client on the Clients page.',
       );
-    if ([...this.grantRequests.values()].some(request => request.clientId === client.id))
-      throw new CuError('busy', 'A request for this client is already waiting for the user.');
+    const pending = this.grantDecisions.get(client.id);
+    if (pending) return pending;
     if (this.grantRequests.size >= 3) throw new CuError('busy', 'Too many pending authorization requests.');
+    const decision = this.askForGrant(client, requestedAppId).finally(() => this.grantDecisions.delete(client.id));
+    this.grantDecisions.set(client.id, decision);
+    return decision;
+  }
+  private async askForGrant(client: Client, requestedAppId?: string): Promise<unknown> {
     const requestId = randomUUID();
+    let pending: PendingGrant | undefined;
     let approved = false;
     try {
       approved = await this.requestDecision(
         resolve => {
-          this.grantRequests.set(requestId, { clientId: client.id, resolve });
+          pending = { clientId: client.id, resolve };
+          this.grantRequests.set(requestId, pending);
           this.options.emit({
             event: 'grant_request',
+            ...(this.hostFeatures.has(GRANT_CONTEXT_FEATURE)
+              ? { allApps: client.grant.allApps === true, ...(requestedAppId ? { requestedAppId } : {}) }
+              : {}),
             requestId,
             clientId: client.id,
             name: client.name,
@@ -1120,16 +1242,19 @@ export class Runtime implements RpcService {
     }
     const current = this.clients.clients.get(client.id);
     if (!current) throw new CuError('unauthorized', 'Client revoked.');
+    if (pending?.error) throw pending.error;
     if (!approved) throw new CuError('permission_denied', 'The user did not allow all applications, or the request expired.');
     return { granted: true, authorization: this.authorization(current) };
   }
   async close(): Promise<void> {
     clearInterval(this.reaper);
+    clearTimeout(this.refreshTimer);
     for (const pair of this.pairs.values()) pair.resolve(false);
     for (const request of this.grantRequests.values()) request.resolve(false);
     await this.control({ command: 'stop' });
     await Promise.allSettled(this.options.backends.map(b => b.close()));
     // EOF 可以紧跟撤销命令。先停止输入，再等待客户端保存，避免正常退出丢失撤销。
     await this.clients.flush();
+    await this.directory?.flush();
   }
 }

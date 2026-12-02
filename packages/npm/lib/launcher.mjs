@@ -28,7 +28,8 @@ Usage: computer-use [--app-path PATH] <command> [options]
   setup [--profile NAME] [--json]  Find/install the official App and report setup
   preflight [--profile NAME]      Read App, host and selected profile status
   skill prompt [--profile NAME]  Print instructions for your Agent
-  pair --profile NAME --name NAME Request pairing; approve locally in the App
+  connect --profile NAME          Reuse the connection or request first pairing (newer Apps)
+  pair --profile NAME --name NAME Request first pairing on older Apps
   doctor [--profile NAME]         Check the connected desktop service
   targets [--profile NAME]        List authorized windows
   mcp stdio [--profile NAME]      Forward stdio directly to the bundled MCP server

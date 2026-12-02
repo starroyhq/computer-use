@@ -84,29 +84,23 @@ internal sealed class HostApplication : ApplicationContext, ISettingsHost
         _tray.DoubleClick += (_, _) => _window.ShowPage();
         Updates.Changed += StateChanged;
 
-        _window.FormClosing += (_, e) =>
+        // Windows can cancel a logoff after querying the forms. Retire the worker
+        // only when WinForms confirms the application or session is actually closing.
+        _window.FormClosed += (_, _) =>
         {
             if (_exiting) return;
-            if (e.CloseReason == CloseReason.UserClosing)
+            BeginExit();
+            // 注销或关机时只能在 UI 线程同步等待。把释放放到线程池执行并限时，
+            // 否则 HostRuntime 的 await 需要回到这个被阻塞的 UI 线程，会互相等待。
+            var runtime = _runtime;
+            _runtime = null;
+            if (runtime is not null)
             {
-                e.Cancel = true;
-                _window.Hide();
+                try { Task.Run(() => runtime.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(10)); }
+                catch { }
             }
-            else
-            {
-                _exiting = true;
-                PublishExitState();
-                // 注销或关机时只能在 UI 线程同步等待。把释放放到线程池执行并限时，
-                // 否则 HostRuntime 的 await 需要回到这个被阻塞的 UI 线程，会互相等待。
-                var runtime = _runtime;
-                _runtime = null;
-                if (runtime is not null)
-                {
-                    try { Task.Run(() => runtime.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(10)); }
-                    catch { }
-                }
-                _tray.Visible = false;
-            }
+            _tray.Dispose();
+            ExitThread();
         };
         // 先创建窗口句柄：后台启动（不显示窗口）时，运行时事件与启动任务同样能投递到界面线程。
         _ = _window.Handle;
@@ -299,8 +293,14 @@ internal sealed class HostApplication : ApplicationContext, ISettingsHost
             var apps = client.TryGetProperty("appIds", out var values) && values.ValueKind == JsonValueKind.Array
                 ? values.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String).Select(value => value.GetString() ?? "").ToArray()
                 : Array.Empty<string>();
+            // A missing profile list means the host could not establish which connections are local.
+            var profiles = client.TryGetProperty("profiles", out var names) && names.ValueKind == JsonValueKind.Array
+                ? names.EnumerateArray().Where(value => value.ValueKind == JsonValueKind.String)
+                    .Select(value => value.GetString()!).Where(AgentCommand.ValidProfile).ToArray() : null;
+            long? lastUsedAt = client.TryGetProperty("lastUsedAt", out var lastUsed) && lastUsed.ValueKind == JsonValueKind.Number
+                && lastUsed.TryGetInt64(out var milliseconds) && milliseconds >= 0 ? milliseconds : null;
             result.Add(new ClientInfo(id, name.Length <= 80 ? name : name[..80], apps, Flag(client, "allApps"),
-                Flag(client, "browser"), Flag(client, "foreground")));
+                Flag(client, "browser"), Flag(client, "foreground"), profiles, lastUsedAt));
         }
         return result;
     }
@@ -333,17 +333,22 @@ internal sealed class HostApplication : ApplicationContext, ISettingsHost
         ApprovalDetails details;
         if (isGrant)
         {
-            // Agent 发起的升级：显示与客户端页一致的短标识、现有范围和申请的范围，默认拒绝。
             var paths = request.TryGetProperty("appIds", out var current) && current.ValueKind == JsonValueKind.Array
                 ? current.EnumerateArray().Select(value => SettingsForm.DisplayAppId(value.GetString() ?? "")).ToArray() : Array.Empty<string>();
+            var currentAllApps = request.TryGetProperty("allApps", out var allAppsValue)
+                ? allAppsValue.ValueKind == JsonValueKind.True : _clients.Any(client => client.Id == grantClient && client.AllApps);
+            var scope = currentAllApps ? L10n.T(Msg.ClientsAllApps)
+                : paths.Length == 0 ? L10n.T(Msg.ApprovalNone) : string.Join("\n", paths);
+            var sections = new List<ApprovalSection>();
+            var requestedApp = String(request, "requestedAppId");
+            if (requestedApp.Length > 0)
+                sections.Add(new ApprovalSection(L10n.T(Msg.ApprovalTarget), SettingsForm.DisplayAppId(requestedApp)));
+            sections.Add(new ApprovalSection(L10n.T(Msg.ApprovalGrantCurrent), scope));
+            sections.Add(new ApprovalSection(L10n.T(Msg.ApprovalDesktopScope), L10n.T(Msg.ClientsAllApps), L10n.T(Msg.ApprovalAllAppsDetail)));
+            sections.Add(new ApprovalSection(L10n.T(Msg.ApprovalForeground), L10n.T(Msg.ApprovalForegroundAllowed)));
+            sections.Add(new ApprovalSection(L10n.T(Msg.ApprovalBehavior), L10n.T(Msg.ApprovalGrantOrigin)));
             details = new ApprovalDetails(L10n.T(Msg.ApprovalGrantTitle), String(request, "name"),
-                L10n.T(Msg.ApprovalClientId), ShortId(grantClient), new[]
-                {
-                    new ApprovalSection(L10n.T(Msg.ApprovalGrantCurrent), paths.Length == 0 ? L10n.T(Msg.ApprovalNone) : string.Join("\n", paths)),
-                    new ApprovalSection(L10n.T(Msg.ApprovalDesktopScope), L10n.T(Msg.ClientsAllApps), L10n.T(Msg.ApprovalAllAppsDetail)),
-                    new ApprovalSection(L10n.T(Msg.ApprovalForeground), L10n.T(Msg.ApprovalForegroundAllowed)),
-                    new ApprovalSection(L10n.T(Msg.ApprovalBehavior), L10n.T(Msg.ApprovalGrantOrigin)),
-                });
+                L10n.T(Msg.ApprovalClientId), ShortId(grantClient), sections);
         }
         else if (isPair)
         {
@@ -385,8 +390,11 @@ internal sealed class HostApplication : ApplicationContext, ISettingsHost
                 try
                 {
                     if (isGrant)
-                        // 批准沿用客户端页的 grant_all_apps；requestId 让运行时把结果交回发起请求的 Agent。
-                        await source.SendControlAsync(allow ? "grant_all_apps" : "grant_deny", clientId: grantClient, requestId: identifier);
+                    {
+                        // New runtimes bind grant_allow to a live task request. Older hosts used the manual grant command.
+                        var approve = request.TryGetProperty("allApps", out _) ? "grant_allow" : "grant_all_apps";
+                        await source.SendControlAsync(allow ? approve : "grant_deny", clientId: grantClient, requestId: identifier);
+                    }
                     else
                         // 明确确认已展示全应用范围；旧宿主不会发送此字段，运行时据此拒绝扩权。
                         await source.SendControlAsync(isPair ? (allow ? "pair_allow" : "pair_deny") : (allow ? "foreground_allow" : "foreground_deny"),
@@ -668,9 +676,8 @@ internal sealed class HostApplication : ApplicationContext, ISettingsHost
         }
     }
 
-    private async Task ExitAsync()
+    private void BeginExit()
     {
-        if (_exiting) return;
         _controlRevision++;
         _exiting = true;
         PublishExitState();
@@ -678,8 +685,13 @@ internal sealed class HostApplication : ApplicationContext, ISettingsHost
         _quitRegistration?.Unregister(null);
         _recoverRegistration?.Unregister(null);
         Updates.Dispose();
+    }
+
+    private async Task ExitAsync()
+    {
+        if (_exiting) return;
+        BeginExit();
         await StopAsync(L10n.T(Msg.StatusQuitting));
-        _tray.Visible = false;
         _tray.Dispose();
         _window.Dispose();
         ExitThread();

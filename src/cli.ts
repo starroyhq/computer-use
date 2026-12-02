@@ -9,8 +9,9 @@ import { z } from 'zod';
 import { createRuntimeClient, recoverRuntime } from './runtime-client.js';
 import { CuError, errorResult } from './contracts.js';
 import { credentialDir, dataDir } from './paths.js';
-import { atomicJson, privateDirectory, readJson } from './storage.js';
-import { schemas, type Method } from './schema.js';
+import { privateDirectory, readJson } from './storage.js';
+import { connectProfile } from './profile-connection.js';
+import { pairSchema, schemas, type Method } from './schema.js';
 import { VERSION } from './version.js';
 import { exportSkill, instructions, localPaths, preflight, setupPrompt, validateProfile, writeSkill } from './skill.js';
 
@@ -33,6 +34,7 @@ async function pruneScreenshots(directory: string): Promise<void> {
 
 const help = `Computer Use ${VERSION} — local desktop runtime
 
+computer-use connect --profile NAME [--name "My Agent"] [--all-apps | --app ID ...] [--browser]
 computer-use pair --name "My Agent" [--profile default]
 computer-use pair --name "My Agent" --all-apps --browser
 computer-use pair --name "Scoped Agent" --app com.apple.TextEdit
@@ -57,7 +59,9 @@ computer-use update download --out DIR [--release X.Y.Z] [--installer] [--progre
 Methods: ${Object.keys(schemas).join(', ')}
 
 Global options: --socket PATH, --profile NAME
-Other commands use profile "default" when --profile is omitted. skill prompt and
+connect requires an explicit profile and reuses its verified connection. Scope
+flags apply only when creating a connection. Other commands use profile
+"default" when --profile is omitted. skill prompt and
 skill export without --profile let the current agent choose its own profile.
 Pairing without scope flags requests all desktop apps, including future apps and
 windows. --app keeps an explicit scope; --browser alone grants only the isolated
@@ -70,7 +74,6 @@ recover repairs service faults only; it never clears pause/stop, grants access,
 or replays actions. Use a new session and fresh observation after recovery.
 `;
 const credentialSchema = z.object({ clientId: z.string(), token: z.string().min(20) });
-const pairResultSchema = credentialSchema;
 function commandLine() {
   try {
     return parseArgs({
@@ -186,21 +189,29 @@ async function main(): Promise<void> {
   }
   // 只在需要运行时的命令里解析 IPC 路径：Windows 上生成配置不应要求托盘程序正在运行。
   const connect = () => createRuntimeClient(values.socket);
-  if (command === 'pair') {
-    if ((await readJson(credentialsPath)) !== undefined)
-      throw new CuError('invalid_request', 'Profile already exists; choose another profile or remove it explicitly.');
-    const client = await connect();
-    const result = pairResultSchema.parse(
-      await client.call(undefined, 'pair', {
-        name: values.name ?? profile,
-        appIds: values.app ?? [],
-        ...(values['all-apps'] !== undefined ? { allApps: values['all-apps'] } : {}),
-        browser: values.browser ?? false,
-      }),
-    );
-    await privateDirectory(credentialDir);
-    await atomicJson(credentialsPath, result);
-    process.stdout.write(JSON.stringify({ clientId: result.clientId, profile, paired: true }) + '\n');
+  if (command === 'connect' || command === 'pair') {
+    if (
+      command === 'connect' &&
+      (values.profile === undefined ||
+        positionals.length !== 1 ||
+        Object.keys(values).some(key => !['profile', 'name', 'app', 'all-apps', 'browser', 'socket'].includes(key)))
+    )
+      throw new CuError('invalid_request', 'Use connect --profile NAME [--name NAME] [--all-apps | --app ID ...] [--browser].');
+    const scope = pairSchema.safeParse({
+      name: values.name ?? profile,
+      appIds: values.app ?? [],
+      ...(values['all-apps'] !== undefined ? { allApps: values['all-apps'] } : {}),
+      browser: values.browser ?? false,
+    });
+    if (!scope.success) throw new CuError('invalid_request', 'Provide a client name and a valid application/browser scope.');
+    const { clientId, reused } = await connectProfile({
+      mode: command,
+      profile,
+      directory: credentialDir,
+      client: connect(),
+      scope: scope.data,
+    });
+    process.stdout.write(JSON.stringify(command === 'pair' ? { clientId, profile, paired: true } : { profile, clientId, reused }) + '\n');
     return;
   }
   const credential = credentialSchema.safeParse(await readJson(credentialsPath));
@@ -209,7 +220,7 @@ async function main(): Promise<void> {
       'unauthorized',
       command === 'recover'
         ? 'Fault recovery requires an existing credential profile. Review authorization in the local app; do not re-pair automatically.'
-        : 'No valid credential profile. Run computer-use pair first.',
+        : 'No valid credential profile. Choose the profile bound to this agent and run computer-use connect --profile NAME.',
     );
   if (command === 'recover') {
     if (positionals.length !== 1 || Object.keys(values).some(key => key !== 'profile' && key !== 'socket'))

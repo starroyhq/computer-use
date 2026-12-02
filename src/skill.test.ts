@@ -61,6 +61,8 @@ describe('local onboarding', () => {
     expect(prompt).toContain('保留用户自定义改动');
     expect(prompt).toContain('首次配对由我在本机批准');
     expect(prompt).toContain('允许所有应用');
+    expect(prompt).toContain('connect --profile NAME');
+    expect(prompt).toContain('request_all_apps');
     expect(prompt).toContain('保留原凭据和 profile');
     expect(prompt).toContain('computer-use-download-1308799022.cos.ap-guangzhou.myqcloud.com/computer-use/latest.json');
     expect(prompt).toContain('校验失败或用户取消立即停止');
@@ -276,6 +278,10 @@ describe('local onboarding', () => {
         { id: 'other-client', name: 'Someone else' },
         { id: 'test-client', shortId: 'test-cli' },
       ],
+      [
+        { id: 'other-client', name: 42 },
+        { id: 'test-client', shortId: 'test-cli' },
+      ],
       [undefined, { id: 'test-client', shortId: 'test-cli' }],
     ] as const) {
       const socket = await server((request, peer) =>
@@ -283,6 +289,10 @@ describe('local onboarding', () => {
       );
       const result = await preflight({ ...options(), socket });
       expect(result.profile.client).toEqual(expected);
+      if (client?.id === 'other-client') {
+        expect(result.profile.state).toBe('unauthorized');
+        expect(result.profile.authorization).toBeUndefined();
+      }
       expect(JSON.stringify(result)).not.toContain(token);
     }
   });

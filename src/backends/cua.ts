@@ -8,6 +8,7 @@ import type { CuaDriverLike, ToolResult, WindowElement, WindowInfo, WindowStateO
 import {
   CuError,
   hasPixels,
+  MAX_WINDOW_CANDIDATES,
   type ActContext,
   type Action,
   type Backend,
@@ -34,7 +35,7 @@ export type CuaConnection = Pick<
 >;
 type State = { snapshot: WindowStateOutput; session: string; consumed: boolean };
 type AppList = Awaited<ReturnType<CuaConnection['listApps']>>['apps'];
-const VERSION = '0.47.8';
+const VERSION = '0.71.1';
 // 本 App 自身（菜单栏应用）。驱动 0.37.0 的 list_apps 开始把运行中的菜单栏应用列为 running，
 // 本 App 的设置和批准窗口不能因此成为桌面目标。
 const HOST_BUNDLE_ID = 'com.starroy.computeruse';
@@ -164,14 +165,28 @@ function checkResult(result: ToolResult, mutation: true): BackendExecution;
 function checkResult(result: ToolResult, mutation = false): BackendExecution | undefined {
   // 工具结果已经返回：即使效果不明，也没有仍在进行的输入。
   if (result.isError) {
-    // 驱动 0.38.0 起（trycua/cua#5616），Windows 前台拖拽在目标窗口没能激活、或起点被别的窗口挡住时，
-    // 在按下按键之前拒绝（effect: refused），什么都没有发出。macOS 前台点击也报 foreground_unavailable，
-    // 但不带 effect: refused，可能在派发途中失败，仍按结果不明处理。
-    if (mutation && result.errorCode === 'foreground_unavailable' && structured(result)?.effect === 'refused')
-      throw new CuError('unavailable', FOREGROUND_REFUSED);
-    // 驱动 0.47.8 在派发前重新检查 AXEnabled；只把明确拒绝视为未发送输入。
-    if (mutation && result.errorCode === 'element_disabled' && structured(result)?.effect === 'refused')
-      throw new CuError('invalid_request', 'The desktop control is disabled; nothing was sent. Observe the window again before retrying.');
+    // 只有本次工具调用明确报告派发前拒绝，才能告知调用者输入未发出。
+    if (mutation && structured(result)?.effect === 'refused') {
+      switch (result.errorCode) {
+        case 'foreground_unavailable':
+          throw new CuError('unavailable', FOREGROUND_REFUSED);
+        case 'element_disabled':
+          throw new CuError(
+            'invalid_request',
+            'The desktop control is disabled; nothing was sent. Observe the window again before retrying.',
+          );
+        case 'target_occluded':
+          throw new CuError(
+            'background_unavailable',
+            'A popup or menu covers that point. No click was sent. Observe the window again and use a visible element from the popup.',
+          );
+        case 'window_not_key':
+          throw new CuError(
+            'background_unavailable',
+            'The app could not direct background input to this window. No input was sent. Observe the window again and check for a dialog.',
+          );
+      }
+    }
     throw failure(result.errorCode, mutation, true);
   }
   // UniFFI's ActionEffect enum: Confirmed=0; Partial=1; Unverifiable=2;
@@ -188,6 +203,22 @@ function structured(result: ToolResult): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
+}
+
+// 驱动的 new_windows 是本次动作期间全桌面的窗口差集。earlier_new_windows 属于上个动作。
+function newWindowIds(result: ToolResult, target: Target): string[] {
+  const events = structured(result)?.new_windows;
+  if (!Array.isArray(events)) return [];
+  const ids = new Set<string>();
+  for (const event of events) {
+    const window = record(event);
+    if (!window || window.pid !== target.pid) continue;
+    const id = window.window_id;
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0 || id > 0xffff_ffff || id === target.windowId) continue;
+    ids.add(`desktop:${target.pid}:${id}`);
+    if (ids.size === MAX_WINDOW_CANDIDATES) break;
+  }
+  return [...ids];
 }
 
 // 按 Unicode 码位分段，不把代理对拆开。
@@ -252,6 +283,24 @@ function exactTarget(target: Target): { pid: number; windowId: bigint } {
   )
     throw new CuError('invalid_request', 'An exact desktop process and window are required.');
   return { pid: target.pid!, windowId: BigInt(target.windowId!) };
+}
+
+// macOS 把系统共享指示器列在被捕获的应用下，它和实际应用窗口都可能位于第 0 层。
+function isAppWindow(window: WindowInfo): boolean {
+  return (window.layer === undefined || window.layer === 0) && window.kind !== 'window_sharing_indicator';
+}
+
+function previousWindowIds(windows: WindowInfo[], target: Target): string[] | undefined {
+  const ids = new Set<string>();
+  for (const window of windows) {
+    if (!isAppWindow(window) || window.windowId <= 0n || window.windowId > 0xffff_ffffn) continue;
+    // 无归属的旧窗口在动作后可能才识别出归属，此时差集无法证明它是新出现的。
+    if (window.pid === undefined) return undefined;
+    if (window.pid !== target.pid) continue;
+    ids.add(`desktop:${window.pid}:${window.windowId}`);
+    if (ids.size > 256) return undefined;
+  }
+  return ids.has(target.id) ? [...ids] : undefined;
 }
 
 // 观察里的目标取实时标题；列出目标时记下的 offScreen 此后可能已不成立，不带进观察。
@@ -422,7 +471,7 @@ function observedElements(elements: WindowElement[], pixels?: { window: Bounds; 
 }
 
 // Cua Driver 0.28.2 的 macOS 坐标滚轮路径方向与请求相反，且与系统"自然滚动"设置无关
-// （开启、关闭两种设置下均实测反向），派发前需交换方向。0.47.8 的滚轮路径仍使用相同的方向符号。
+// （开启、关闭两种设置下均实测反向），派发前需交换方向。0.71.1 的滚轮路径仍使用相同的方向符号。
 const reversed = { up: 'down', down: 'up', left: 'right', right: 'left' } as const;
 
 // 驱动 0.35.2 起，Electron 窗口的后台滚动不再发滚轮事件，改走辅助功能，按请求的方向显示更多内容：方向不能交换。
@@ -731,7 +780,7 @@ export class CuaBackend implements Backend {
           if (window.pid !== undefined && window.pid !== app.pid) continue;
           // 驱动 0.36.0 起，按 pid 查询的 list_windows 返回该进程所有层的窗口（菜单、浮层、状态栏项等）；
           // 不带 pid 时仍只有第 0 层。目标只列第 0 层的普通窗口，两种授权方式一致。
-          if (window.layer !== undefined && window.layer !== 0) continue;
+          if (!isAppWindow(window)) continue;
           const windowId = Number(window.windowId);
           if (!Number.isSafeInteger(windowId) || windowId <= 0) continue;
           const offScreen = window.isOnScreen
@@ -770,14 +819,16 @@ export class CuaBackend implements Backend {
     );
   }
 
-  // 只取元素：不抓取窗口图像，也就没有合并请求时偶发的约 5 秒首帧等待。
-  // 驱动在这条路径上不返回窗口几何，另用 listWindows 取（约 40 毫秒）。
-  private async observeElements(target: Target): Promise<BackendObservation> {
+  private async targetWindow(target: Target): Promise<{ window: WindowInfo; windows: WindowInfo[] } | undefined> {
     const { pid, windowId } = exactTarget(target);
-    // 先取几何再走树：窗口在两者之间移动时，动作前的 validate 会因几何不符判为过期，不会放行前后不一致的快照。
     const { windows } = await this.read(client => client.listWindows({ pid, onScreenOnly: false }, readOptions()));
-    const window = windows.find(item => item.windowId === windowId && (item.pid === undefined || item.pid === pid));
-    if (!window) throw new CuError('not_found', 'Desktop window no longer exists.');
+    const window = windows.find(item => item.windowId === windowId && (item.pid === undefined || item.pid === pid) && isAppWindow(item));
+    return window && { window, windows };
+  }
+
+  // 只取元素时驱动不返回窗口几何；窗口在读几何和 AX 树之间移动会被派发前的 validate 检出。
+  private async observeElements(target: Target, window: WindowInfo): Promise<BackendObservation> {
+    const { pid, windowId } = exactTarget(target);
     let session = this.session;
     const state = await this.read(client => {
       session = this.session;
@@ -823,7 +874,9 @@ export class CuaBackend implements Backend {
 
   async observe(target: Target, options?: ObserveOptions): Promise<BackendObservation> {
     if (!(await this.owner(target))) throw new CuError('not_found', 'Desktop target is no longer owned by the authorized application.');
-    if (options?.pixels === false) return this.observeElements(target);
+    const current = await this.targetWindow(target);
+    if (!current) throw new CuError('not_found', 'The desktop target is no longer an available application window.');
+    if (options?.pixels === false) return this.observeElements(target, current.window);
     let session = this.session;
     const capture = () =>
       this.read(client => {
@@ -975,6 +1028,10 @@ export class CuaBackend implements Backend {
   }
 
   async validate(observation: BackendObservation): Promise<boolean> {
+    return (await this.validatedWindows(observation)) !== undefined;
+  }
+
+  private async validatedWindows(observation: BackendObservation): Promise<WindowInfo[] | undefined> {
     const state = this.states.get(observation);
     if (
       !state ||
@@ -983,17 +1040,11 @@ export class CuaBackend implements Backend {
       this.latest.get(`${observation.target.pid}:${observation.target.windowId}`) !== observation ||
       !(await this.owner(observation.target))
     )
-      return false;
-    const target = exactTarget(observation.target);
+      return undefined;
     // Re-observing AX would mint new tokens. Geometry-only discovery leaves the
     // original snapshot tokens intact; Driver checks their generation at dispatch.
-    const { windows } = await this.read(client => client.listWindows({ pid: target.pid, onScreenOnly: false }, readOptions()));
-    return windows.some(
-      window =>
-        window.windowId === target.windowId &&
-        (window.pid === undefined || window.pid === target.pid) &&
-        sameBounds(window.bounds, observation.bounds),
-    );
+    const current = await this.targetWindow(observation.target);
+    return current && sameBounds(current.window.bounds, observation.bounds) ? current.windows : undefined;
   }
 
   async act(
@@ -1008,8 +1059,15 @@ export class CuaBackend implements Backend {
       throw new CuError('unavailable', 'An earlier desktop action was interrupted. Restart the native host before sending more actions.');
     if (signal.aborted) throw new CuError('cancelled', 'Desktop action cancelled before dispatch.');
     if (mode !== 'background' && mode !== 'foreground') throw new CuError('invalid_request', 'Explicit delivery mode is required.');
-    if (!(await this.validate(observation))) throw new CuError('stale_snapshot', 'Observe the desktop target again before acting.');
+    const windows = await this.validatedWindows(observation);
+    if (!windows) throw new CuError('stale_snapshot', 'Observe the desktop target again before acting.');
     const { pid, windowId } = exactTarget(observation.target);
+    const baseline =
+      context?.detectWindowChanges &&
+      this.platform === 'darwin' &&
+      (action.type === 'click' || action.type === 'key' || action.type === 'menu')
+        ? previousWindowIds(windows, observation.target)
+        : undefined;
     const state = this.states.get(observation)!;
     const args: Record<string, unknown> = { pid, window_id: Number(windowId), session: state.session, delivery_mode: mode };
     const element = (id: string): string => {
@@ -1287,6 +1345,11 @@ export class CuaBackend implements Backend {
       } else result = await client.callTool(tool, JSON.stringify(args), { signal: combined });
       if (foreground) this.lastForegroundInput = Date.now();
       const execution = tool === 'type_text' ? this.typeOutcome(result, web) : checkResult(result, true);
+      if (baseline) execution.previousWindowIds = baseline;
+      if (this.platform === 'darwin' && (action.type === 'click' || action.type === 'key')) {
+        const ids = newWindowIds(result, observation.target);
+        if (ids.length > 0) execution.newWindowIds = ids;
+      }
       if (pasteSession && paste) {
         const session = pasteSession;
         pasteSession = undefined;

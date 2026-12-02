@@ -524,9 +524,16 @@ final class HostApplication: NSObject, NSApplicationDelegate, NSMenuDelegate, Ho
 
     /// Agent 发起的全应用授权请求：显示客户端名称、与客户端页一致的短标识和现有范围。
     static func grantRequestMessage(_ event: HostEvent) -> String {
-        let apps = (event.appIds ?? []).joined(separator: "\n")
-        return tr(.approvalGrantBody, event.name ?? "", ClientRecord.shortID(event.clientId ?? ""),
+        let apps = event.allApps == true ? tr(.approvalAllApps) : (event.appIds ?? []).joined(separator: "\n")
+        let target = event.requestedAppId.map { "\n" + tr(.approvalRequestedApp, $0) } ?? ""
+        return tr(.approvalGrantBody, event.name ?? "", ClientRecord.shortID(event.clientId ?? ""), target,
                   apps.isEmpty ? tr(.approvalNone) : apps)
+    }
+
+    static func grantDecisionCommand(for event: HostEvent, allowed: Bool) -> String {
+        guard allowed else { return "grant_deny" }
+        // 旧运行时不带 allApps。新版 grant_allow 只对尚在等待的请求有效。
+        return event.allApps == nil ? "grant_all_apps" : "grant_allow"
     }
 
     private func showApproval(_ event: HostEvent, token: UUID) {
@@ -558,8 +565,7 @@ final class HostApplication: NSObject, NSApplicationDelegate, NSMenuDelegate, Ho
         // 弹窗被撤回（请求已过期或已处理）时，运行时不再接受决定。
         guard generation == token, !stopping, !approvals.activeWithdrawn else { return }
         if event.event == "grant_request" {
-            // 批准沿用客户端页的 grant_all_apps 命令；requestId 让运行时把结果交回发起请求的 Agent。
-            send(allowed ? "grant_all_apps" : "grant_deny", clientID: event.clientId, requestID: event.requestId)
+            send(Self.grantDecisionCommand(for: event, allowed: allowed), clientID: event.clientId, requestID: event.requestId)
             return
         }
         let prefix = event.event == "pair_request" ? "pair" : "foreground"
@@ -656,7 +662,7 @@ final class HostApplication: NSObject, NSApplicationDelegate, NSMenuDelegate, Ho
         guard Alerts.confirm(tr(.clientsGrantTitle, client.name), tr(.clientsGrantBody), confirm: tr(.clientsGrantConfirm), defaultCancel: true) else { return }
         // A modal runs a nested event loop: stop, revoke or restart may have happened while it was open.
         guard generation == token, running, !stopping, !terminating,
-              let current = clients.first(where: { $0.id == id }), current == client,
+              let current = clients.first(where: { $0.id == id }), current.hasSameGrant(as: client),
               let request = clientGrants.begin(client: current, generation: token) else { return }
         stateChanged()
         guard send("grant_all_apps", clientID: id, requestID: request.requestID) else {

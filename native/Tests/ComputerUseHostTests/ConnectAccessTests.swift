@@ -105,7 +105,7 @@ final class ConnectAccessTests: XCTestCase {
         XCTAssertTrue(access.selectProfile("work-agent"))
         let pair = ConnectAccess.pairCommand(paths: paths, profile: "work-agent")
         XCTAssertTrue(pair.contains("App'\\''s $Resources"), "Shell paths must preserve quotes and dollar signs as literals")
-        XCTAssertTrue(pair.hasSuffix("'pair' '--profile' 'work-agent' '--name' 'My Agent'"))
+        XCTAssertTrue(pair.hasSuffix("'connect' '--name' 'My Agent' '--profile' 'work-agent'"))
         let config = try XCTUnwrap(ConnectAccess.configuration(paths: paths, profile: "work-agent"))
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any])
         let servers = try XCTUnwrap(object["mcpServers"] as? [String: [String: Any]])

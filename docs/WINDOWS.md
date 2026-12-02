@@ -32,7 +32,7 @@ Set-Location "$env:LOCALAPPDATA\Programs\Computer Use"
 
 ## 复制安装提示词接入 Agent
 
-在 App 的“接入”页点击“复制安装提示词”，粘贴给你的 Agent，由它安装 Skill 并完成连接。系统权限和首次客户端授权仍须由你在本机批准。已有授权且属于当前 Agent 的 profile 可以复用。
+在 App 的“接入”页点击“复制安装提示词”，粘贴给你的 Agent，由它安装 Skill 并完成连接。系统权限和首次客户端授权仍须由你在本机批准。同一个 Agent 在后续对话自动复用已绑定的 profile。受限桌面连接需要扩大范围时，任务可以直接唤起托盘 App 的确认框。
 
 展开“高级接入”可指定已有或新建的 profile、复制配对命令和 stdio MCP 配置，并启用本机 HTTP MCP。留空时由 Agent 自行选择并记录 profile。指定名称后，安装提示词、配对命令和 MCP 配置使用该名称。复制的内容不含配对凭据。在包目录中运行 `bin\node.exe runtime\cli.js skill prompt` 也可输出安装提示词。
 
@@ -80,7 +80,7 @@ node scripts/package-windows.mjs --arch x64 --verify-only
 & '.\artifacts\Computer Use Windows x64\ComputerUse.WindowsHost.exe'
 ```
 
-省略 `--arch` 时默认使用当前 Node 的架构。打包脚本从官方来源下载对应架构的固定 Node 24.21.0 与 Cua Driver 0.47.8 包，同时核对官方清单和固定 SHA-256；在隔离目录按锁文件安装该架构的生产依赖。它检查托盘程序、Node、驱动与原生 SDK 的架构，实际加载 SDK，并保留 Node、Cua 与项目的许可文件。包内 CLI 为 `bin\node.exe runtime\cli.js`，无需全局 Node。退出托盘会停止服务和输入；便携包运行时不要覆盖。x64 构建和静态校验通过后，还需在 x64 桌面验证配对、截图与输入，才能视作 x64 验收。
+省略 `--arch` 时默认使用当前 Node 的架构。打包脚本从官方来源下载对应架构的固定 Node 24.21.0 与 Cua Driver 0.71.1 包，同时核对官方清单和固定 SHA-256；在隔离目录按锁文件安装该架构的生产依赖。它检查托盘程序、Node、驱动与原生 SDK 的架构，实际加载 SDK，并保留 Node、Cua 与项目的许可文件。包内 CLI 为 `bin\node.exe runtime\cli.js`，无需全局 Node。退出托盘会停止服务和输入；便携包运行时不要覆盖。x64 构建和静态校验通过后，还需在 x64 桌面验证配对、截图与输入，才能视作 x64 验收。
 
 安装程序由上面校验过的便携目录生成，需要 [Inno Setup](https://jrsoftware.org/isinfo.php) 7.0.2 或更高版本：简体中文从这个版本起才是官方语言，Inno Setup 6 默认不带。脚本在 Program Files 与当前用户的程序目录下依次查找 `Inno Setup 7` 与 `Inno Setup 6` 中带简体中文的 `ISCC.exe`，也可用环境变量 `INNO_SETUP_COMPILER` 指定：
 
@@ -112,7 +112,7 @@ EXE、正常运行时的托盘、设置与授权窗口以及安装器共用应�
 
 ```powershell
 Set-Location '.\artifacts\Computer Use Windows x64' # 安装版或预构建 ZIP：改为进入安装目录或解压目录
-& .\bin\node.exe .\runtime\cli.js pair --profile codex --name 'Codex'
+& .\bin\node.exe .\runtime\cli.js connect --profile codex --name 'Codex'
 ```
 
 配对请求须在 60 秒内处理。过期或失效后弹窗自动关闭，排队的失效请求不会再次弹出。点击“允许”仅提交决定，宿主收到运行时确认后才显示“已批准请求”；未授权时需由 Agent 发起新请求。关闭弹窗或按默认按钮均为拒绝。

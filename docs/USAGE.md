@@ -64,7 +64,7 @@ macOS 实机与 Windows 隔离检查的范围见[故障恢复验收](validation-
 从 v0.6.0 起，新配对默认一次授权所有桌面应用；首次在本机宿主批准后，新应用、新窗口、会话过期和宿主重启都不需要重复配对。macOS 的辅助功能与屏幕录制权限仍需在系统中授予 Computer Use。 / Since v0.6.0, new pairings default to one grant for all desktop applications. After initial approval in the local host, new apps, new windows, expired sessions and host restarts do not require pairing again. macOS Accessibility and Screen Recording still need to be granted to Computer Use in system settings.
 
 ```sh
-computer-use pair --profile my-agent --name 'My Agent'
+computer-use connect --profile my-agent --name 'My Agent'
 ```
 
 | 配对参数 / Pairing options | 授权范围 / Scope |
@@ -76,11 +76,17 @@ computer-use pair --profile my-agent --name 'My Agent'
 
 `--all-apps` 与 `--app` 不能同时使用。全应用授权包含桌面浏览器窗口，但不自动包含 Playwright 独立浏览器。配对批准包含前台权限，执行默认仍为 `background`，不自动切换前台。可随时在“客户端”页撤销授权，菜单中的暂停/恢复与紧急停止继续有效。 / `--all-apps` cannot be combined with `--app`. All-application access includes desktop browser windows but does not automatically include the isolated Playwright browser. Pairing includes foreground permission; execution still defaults to `background` without automatic fallback. Revoke access on the Clients page, or use Pause/Resume and Emergency Stop from the host menu.
 
-旧版本配对与显式受限配对保留原授权范围，不自动扩权。在 macOS 或 Windows App 的“客户端”页找到该客户端的卡片，直接点击卡片上的“允许所有应用”，无需先选中列表行。本地确认后即可覆盖当前及未来桌面应用，并包含前台操作权限；应用清单、完整标识、浏览器、前台与撤销放在默认折叠的“高级”区，搜索框可按名称、完整或短标识、应用标识或路径过滤。展开状态在刷新和搜索后保留，长内容可通过页面滚动查看。原 token、profile 和 MCP 配置继续可用，独立浏览器权限保持不变。以该卡片的保存成功反馈和随后同一 profile 的检查结果为准；搜索隐藏客户端时反馈不会转移到其他卡片。旧 App 没有该按钮时，先升级 App 或由用户在本机复核，Agent 不自动删除凭据或重新配对。现有全应用且已有前台权限的 profile 不需要升级或再次配对；只有全应用但缺少前台权限时仍可用该按钮补齐。 / Existing pairings and explicit scoped pairings keep their original grants without automatic expansion. Find the client's card on the macOS or Windows App's Clients page and choose Allow all apps directly on the card, without selecting a list row first. Local confirmation grants current and future desktop applications plus foreground control. The exact app list, full client ID, browser and foreground scope, and revocation live under Advanced; search filters by name, full or short ID, app identifier or path. Expansion survives refresh and search, and long content is available by scrolling the page. The token, profile and MCP configuration are preserved while isolated-browser permission stays unchanged. Wait for that card to confirm persistence, then check the same profile; search never moves a hidden client's feedback to another card. If an older App lacks this control, upgrade or request local user review; Agents never remove credentials or re-pair automatically. A profile already granting all desktop apps and foreground control needs no upgrade or new pairing; an all-app profile missing foreground permission can still use the button to add it.
+同一个 Agent 的安装只绑定一个日常使用的 profile。后续对话沿用该绑定，`connect` 在线核对原客户端，首次并发接入同一 profile 共用一次配对。用户显示名可能重复；没有绑定且归属不清时，只需选一次。旧 CLI 用 `doctor` 检查已有连接，确实首次接入时才用 `pair`。
 
-此升级只面向已有桌面授权的客户端；仅独立浏览器的客户端不能通过该按钮获得桌面权限，应由用户在本机复核所需连接。 / This upgrade is limited to clients that already have desktop access. Browser-only clients cannot acquire desktop permission through this control; the user must review the intended connection locally.
+Keep the Agent installation’s selected profile across conversations. `connect` verifies the original client and concurrent first connections share pairing. If an unbound installation finds ambiguous existing profiles, select one once. Older CLIs use `doctor` with existing credentials and `pair` for first use.
 
-新版 App 也接受 Agent 发起的升级请求：`capabilities.grantRequests` 为 `true` 时，Agent 调用 `request_all_apps`，App 弹出确认框，显示客户端名称、短标识和现有范围，默认按钮是拒绝；用户作答（最多 60 秒）后调用返回，拒绝或过期时返回 `permission_denied`。批准与“客户端”页的按钮效果相同。`preflight`、`doctor` 与 `capabilities` 返回 `client.shortId`（客户端标识的前 8 位，不是凭据），“客户端”页的每张卡片显示同一个短标识，用来认出同名客户端。宿主启动时声明自己支持这个确认框；旧 App 不声明，运行时就不发出请求，Agent 收到 `unavailable` 后改为请用户在“客户端”页操作。只有使用旧版列表界面的 App 才需要先选中客户端行，再点击“允许所有应用”。 / Newer Apps also accept an upgrade request from the Agent: when `capabilities.grantRequests` is `true`, the Agent calls `request_all_apps`, and the App shows a confirmation with the client's name, short ID and current scope, with denial as the default. The call returns after the user answers (up to 60 seconds); denial or expiry returns `permission_denied`. Approval has the same effect as the Clients page button. `preflight`, `doctor` and `capabilities` report `client.shortId` (the first 8 characters of the client ID, not a credential), and each client card shows the same value so clients with the same name can be told apart. The host declares at startup that it can show this confirmation; older Apps do not, so the runtime never sends them the request, and the Agent receives `unavailable` and asks the user to use the Clients page instead. Only older Apps with a list-based Clients page require selecting the client row before choosing Allow all apps.
+**任务内扩权。** 当前任务需要原桌面范围以外的应用时，Agent 调用 `request_all_apps`。本机直接弹出一次确认，说明原范围与扩大后的权限；支持 `capabilities.grantRequestContext` 时可以携带目标应用 `requestedAppId`。批准后沿用原连接刷新窗口列表并继续，拒绝或超时则停止申请。扩权包括未来应用和前台鼠标键盘，独立浏览器权限单独管理。仅浏览器客户端不能以此获得桌面权限。
+
+**Approval during a task.** When an app falls outside the existing desktop grant, the Agent calls `request_all_apps` and the local App asks once. With `capabilities.grantRequestContext`, the Agent can include the required app in `requestedAppId`. Approval covers current and future desktop apps and foreground input. Refresh targets with the original connection. Stop requesting after denial or timeout. Isolated browser access remains independent.
+
+仅当旧宿主不支持弹窗（`capabilities.grantRequests` 缺失或为 false）时，才需在“客户端 → 允许所有应用”中批准。客户端页也可按 profile、名称、标识或应用搜索并撤销。已确认没有本机 profile 的记录单独折叠，仍可展开管理。
+
+On a host without `capabilities.grantRequests`, choose **Clients → Allow all apps** manually. Clients also supports search and revocation. Connections without a matching local profile are grouped separately and can still be managed.
 
 `doctor` 与 `capabilities` 的 `authorization` 返回当前客户端的实际范围；在线 `preflight.profile.authorization` 提供相同信息。`targets` 只列出此范围内的窗口，未授权应用的窗口会完全省略。窗口缺失时先检查 `allApps` 和 `appIds`，不要把范围限制误判为应用没启动、系统权限丢失或需要逐窗授权。旧服务缺少 `authorization` 时范围未知，通过 App“客户端”页核对。 / The `authorization` field in `doctor` and `capabilities` reports the current client's actual grant; online `preflight.profile.authorization` reports the same scope. `targets` omits windows outside that grant entirely. Check `allApps` and `appIds` before interpreting a missing window as an application launch problem, missing system permission or a need for per-window approval. Older hosts without `authorization` leave scope unknown; inspect the App's Clients page.
 
@@ -160,6 +166,16 @@ computer-use action_status --profile codex --json '{"requestId":"be9fefc8-ff22-4
 
 Pause blocks new actions. Emergency stop cancels work and closes executors; desktop input that is interrupted or times out after dispatch stops execution. When the driver call returned normally but its effect cannot be determined (for example the next part of chunked typing), the action is recorded as `unknown` without stopping execution. Controlled-browser input is confined to an isolated page: an uncertain outcome is recorded as `unknown` without stopping execution, and a navigation network error returns `failed`. `unknown` means delivery itself is uncertain; completed dispatch with an unconfirmed effect returns `executed` with `effect: "unconfirmed"` and does not stop execution. Restart never replays actions. Use `computer-use schema <method>` for full parameters.
 
+### macOS 文件选择面板 / macOS file pickers
+
+用点击、快捷键或菜单打开文件面板时，在同一次 `act` 调用中给 `action` 配上同级参数 `"observe": { "elementsOnly": true }`。这样可以读到原窗口的新控件，并检查同一进程在动作前后新增的窗口。若原窗口已显示文件列表和“打开”按钮，可直接操作。若面板单独出现，查 `targets` 核对它是否属于当前任务。本次返回的 `newWindowCandidates` 可能给出候选项，每项只含已授权窗口的 `targetId`。省略 `observe` 时，线索取决于驱动即时报告。面板延迟出现或旧版 App 没有提示时，刷新 `targets` 查找。
+
+切换面板时，记下原窗口的 `targetId`，先用 `session_close` 释放自己的独占会话，再用 `session_open` 打开面板会话，否则同一客户端也会得到 `busy`。重新观察并核对控件后选文件。若后台 ⌘⇧G 返回 `unconfirmed`，先观察“前往文件夹”输入框是否出现，看到输入框后再填写路径。需要短暂使用前台时按已有授权流程操作。若无法确定面板归属，请用户选文件。完成后关闭单独的面板会话，回到上传页面核对文件，或观察新打开的文档。
+
+When a click, key or menu action opens a file picker, pass `"observe": { "elementsOnly": true }` alongside `action` in the same `act` call. It returns the original window’s updated controls and checks for new windows in the same process. Use picker controls on the original window if available. For a separate panel, check `targets` and identify the window for this task. The live result may include `newWindowCandidates` with a `targetId` for each authorized candidate. Without `observe`, hints depend on the driver reporting the window immediately. Refresh `targets` when a delayed panel or an older App gives no hint.
+
+Save the original target ID and call `session_close` on your exclusive session before opening a session on the panel. Otherwise even the same client gets `busy`. Observe and confirm the picker controls before selecting a file. If background ⌘⇧G returns `unconfirmed`, look for the Go to Folder field before entering a path. Use the existing foreground procedure if needed. If the panel is ambiguous, ask the user to select the file. Close the separate panel session afterward and verify the file on the upload page or in the newly opened document.
+
 ## 独立浏览器 / Separate browser
 
 ```sh
@@ -175,7 +191,7 @@ Approve browser pairing locally and consistently use the `browser` profile. List
 
 ## 配置与排错 / Configuration and troubleshooting
 
-- 所有命令与 Agent 配置使用同一 profile；已有 profile 不重复配对。扩大到所有桌面应用使用 App“客户端 → 允许所有应用”，撤销仍在 App 内完成。`credentials remove` 只删除本地文件，不使凭据副本失效。 / Use the same profile in commands and agent configuration. Do not pair an existing profile again. Expand desktop scope through Clients → Allow all apps; revoke in the App to invalidate credentials. `credentials remove` only removes the local file.
+- 所有命令与 Agent 配置使用同一 profile；已有 profile 不重复配对。需要扩大桌面范围时由任务调用 `request_all_apps`，撤销仍在 App 内完成。`credentials remove` 只删除本地文件，不使凭据副本失效。 / Use the same profile in commands and agent configuration. Do not pair an existing profile again. Request desktop scope from the task with `request_all_apps`; revoke in the App to invalidate credentials. `credentials remove` only removes the local file.
 - 移动安装目录后重新生成 `config codex` / `config stdio`，因为配置使用绝对路径。 / Regenerate configuration after moving the installation: launch paths are absolute.
 - HTTP 需在宿主设置窗口的“接入”页启用，只在本次运行有效。macOS 可用 `computer-use config http --profile codex --out private-mcp.json` 导出新文件；Windows 必须导出到宿主私有目录，见 Windows 指南。导出的 JSON 含凭据，不能提交或分享。 / Enable HTTP on the Connect page of the host settings first; it lasts for the current run only. On macOS the command above exports a new private file; Windows requires the host's private data directory. Exported HTTP JSON contains credentials and must not be committed or shared.
 - 桌面不可达先检查宿主状态、登录会话和系统权限；浏览器不可用先检查匹配的 Chromium。旧快照或元素被拒绝时重新观察，不复用旧坐标。 / For desktop failures check the host, login session and OS grants; for browser failures check matching Chromium. Re-observe after stale snapshot or element rejection rather than reusing coordinates.

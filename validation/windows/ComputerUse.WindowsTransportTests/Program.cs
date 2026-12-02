@@ -16,6 +16,7 @@ internal static class Program
     private static async Task Main(string[] args)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Real Windows named pipes are required.");
+        if (args is ["--pair-worker"]) { await PairWorker(); return; }
         if (args is ["--job-grandchild"]) { await Task.Delay(Timeout.Infinite); return; }
         if (args is ["--job-child"])
         {
@@ -26,13 +27,55 @@ internal static class Program
             await Task.Delay(Timeout.Infinite);
             return;
         }
+        Check(HostRuntime.Features.Contains("grant_request") && HostRuntime.Features.Contains("grant_request_context"),
+            "The Windows host advertises both grant requests and the task target confirmation.");
         await RuntimeJobStopsDescendants();
+        await PairingOutcomes();
         await ProbeThenRequest();
         await ConcurrentProbes();
         await CapacityAndIdleTimeout();
         await CancellationAtCapacity();
         await ListenerCreationFailure();
-        Console.WriteLine("PASS: all real Windows transport regressions (no worker, desktop or private user data)");
+        Console.WriteLine("PASS: all real Windows transport regressions (isolated fixtures, no desktop or private user data)");
+    }
+
+    private static async Task PairWorker()
+    {
+        // The first request gets a definite refusal. The second reaches the worker but loses its reply.
+        for (var i = 0; i < 2; i++)
+        {
+            using var request = JsonDocument.Parse(await Console.In.ReadLineAsync() ?? throw new IOException("Expected a fixture request."));
+            var rpc = request.RootElement;
+            Check(rpc.GetProperty("method").GetString() == "pair", "Expected a pairing request.");
+            if (i == 0)
+                Console.WriteLine(JsonSerializer.Serialize(new { @event = "rpc_response", id = rpc.GetProperty("id"),
+                    error = new { code = "permission_denied", message = "Fixture declined." } }));
+            else Console.WriteLine("""{"event":"fixture_received_second_pair"}""");
+        }
+    }
+
+    private static async Task PairingOutcomes()
+    {
+        await using var server = new Server();
+        async Task<JsonElement> Pair()
+        {
+            using var pipe = Connect(server.Name);
+            await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"version\":1,\"id\":\"test\",\"method\":\"pair\",\"params\":{}}\n"));
+            using var reader = new StreamReader(pipe);
+            using var reply = JsonDocument.Parse(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10))
+                ?? throw new IOException("Pairing bridge closed without a reply."));
+            return reply.RootElement.GetProperty("error").Clone();
+        }
+        Check((await Pair()).GetProperty("code").GetString() == "unavailable", "A missing worker has not received the request.");
+        server.StartPairWorker();
+        var denial = await Pair();
+        Check(denial.GetProperty("code").GetString() == "permission_denied" && denial.GetProperty("message").GetString() == "Fixture declined.",
+            "A worker decision passes through unchanged.");
+        var uncertain = await Pair();
+        Check(uncertain.GetProperty("code").GetString() == "unknown_outcome" && uncertain.GetProperty("message").GetString()!.Contains("Clients")
+            && server.Events.Any(e => e.GetProperty("event").GetString() == "fixture_received_second_pair"),
+            "A delivered pairing with no worker reply must direct the caller to check Clients before retrying.");
+        Console.WriteLine("PASS: pairing before dispatch, explicit denial, and lost worker reply");
     }
 
     private static async Task RuntimeJobStopsDescendants()
@@ -232,6 +275,18 @@ internal static class Program
             Listener = (Task)typeof(HostRuntime).GetMethod("AcceptConnectionsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .Invoke(_runtime, [cancellation])!;
             typeof(HostRuntime).GetField("_listener", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_runtime, Listener);
+        }
+        internal void StartPairWorker()
+        {
+            var worker = Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, ArgumentList = { "--pair-worker" }
+            })!;
+            typeof(HostRuntime).GetField("_process", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_runtime, worker);
+            var reader = (Task)typeof(HostRuntime).GetMethod("ReadWorkerAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(_runtime, [worker.StandardOutput.BaseStream])!;
+            typeof(HostRuntime).GetField("_reader", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_runtime, reader);
         }
         public async ValueTask DisposeAsync()
         {

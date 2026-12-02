@@ -4,6 +4,18 @@ import XCTest
 final class ClientGrantTests: XCTestCase {
     private let client = ClientRecord(id: "legacy", name: "Legacy", appIds: ["com.apple.TextEdit"], foreground: false)
 
+    func testProfileMetadataDoesNotInvalidateAnOpenConsentDialog() throws {
+        let event = try HostEvent.parse(Data(#"{"event":"clients","clients":[{"id":"legacy","name":"Legacy","appIds":["com.apple.TextEdit"],"foreground":false,"profiles":["work"],"lastUsedAt":1796172035462},{"id":"other","name":"Legacy","profiles":[]},{"id":"unknown","name":"Legacy"}]}"#.utf8))
+        let clients = try XCTUnwrap(event.clients)
+        XCTAssertEqual(clients[0].profiles, ["work"])
+        XCTAssertEqual(clients[0].lastUsedAt, 1_796_172_035_462)
+        XCTAssertEqual(clients[1].profiles, [])
+        XCTAssertNil(clients[2].profiles)
+        XCTAssertTrue(clients[0].hasSameGrant(as: client))
+        XCTAssertFalse(clients[1].hasSameGrant(as: client))
+        XCTAssertFalse(ClientRecord(id: client.id, name: client.name, allApps: true).hasSameGrant(as: client))
+    }
+
     private func event(request: ClientGrantRequest, ok: Bool, clientID: String? = nil, clients: [String: Any]? = nil, error: [String: String]? = nil) throws -> HostEvent {
         var operation: [String: Any] = ["command": "grant_all_apps", "requestId": request.requestID,
                                       "clientId": clientID ?? request.clientID, "ok": ok]

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -137,6 +137,42 @@ describe('Runtime authorization and execution', () => {
       { event: 'decision_finished', requestId: request.clientId, approved: false },
     ]);
     expect(runtime.clients.clients.size).toBe(0);
+  });
+
+  it('groups only verified local profiles and preserves recent use across host restarts', async () => {
+    const credentialsDir = join(directory, 'credentials');
+    await mkdir(credentialsDir);
+    const restart = async () => {
+      await runtime.close();
+      runtime = new Runtime({
+        dataDir: directory,
+        credentialsDir,
+        backends: [backend],
+        emit: event => events.push(event),
+        now: () => clock,
+      });
+      await runtime.start();
+    };
+    await restart();
+    const mine = await pair('Same Name');
+    const other = await pair('Same Name');
+    await writeFile(join(credentialsDir, 'mine.json'), JSON.stringify(mine));
+    await writeFile(join(credentialsDir, 'alias.json'), JSON.stringify(mine));
+    await writeFile(join(credentialsDir, 'mismatch.json'), JSON.stringify({ clientId: other.clientId, token: mine.token }));
+    await writeFile(join(credentialsDir, 'broken.json'), '{');
+    await call(mine.token, 'targets');
+    await restart();
+    const list = events.findLast(e => e.event === 'clients');
+    expect(list?.clients).toEqual([
+      expect.objectContaining({ id: mine.clientId, profiles: ['alias', 'mine'], lastUsedAt: clock }),
+      expect.objectContaining({ id: other.clientId, profiles: [] }),
+    ]);
+    expect(JSON.stringify(list)).not.toContain(mine.token);
+    expect(JSON.stringify(await call(mine.token, 'capabilities'))).not.toContain('"profiles"');
+    expect(await readFile(join(directory, 'client-activity.json'), 'utf8')).not.toContain(mine.token);
+    await runtime.control({ command: 'revoke', clientId: mine.clientId });
+    await restart();
+    expect(await readFile(join(directory, 'client-activity.json'), 'utf8')).not.toContain(mine.clientId);
   });
 
   it('tells the host each client grant for display, without credentials', async () => {
@@ -395,7 +431,7 @@ describe('Runtime authorization and execution', () => {
   it('keeps a failed scope upgrade restricted and rejects browser-only, revoked and public upgrade requests', async () => {
     const client = await pair();
     const command = { command: 'grant_all_apps' as const, clientId: client.clientId, requestId: randomUUID() };
-    for (const method of ['grant_all_apps', 'control'])
+    for (const method of ['grant_all_apps', 'grant_allow', 'grant_deny', 'control'])
       await expect(call(client.token, method, command)).rejects.toMatchObject({ code: 'invalid_request' });
     const save = vi
       .spyOn(runtime.clients, 'grantAllApps')
@@ -631,6 +667,121 @@ describe('Runtime authorization and execution', () => {
     expect(await duplicate).toMatchObject({ state: 'queued' });
     expect(await first).toMatchObject({ state: 'executed' });
     expect(backend.act).toHaveBeenCalledTimes(1);
+  });
+
+  describe('new desktop window candidates after an action', () => {
+    const parent = { ...target, pid: 42, windowId: 1 };
+    const panel = { ...parent, id: 'desktop:42:2', windowId: 2, title: 'Private panel title' };
+    beforeEach(() => {
+      vi.mocked(backend.targets).mockResolvedValue([parent]);
+      vi.mocked(backend.act).mockResolvedValue({ effect: 'unconfirmed', newWindowIds: [panel.id] });
+    });
+
+    it('returns only matching live windows in the same app and process, without storing the hint', async () => {
+      const { token } = await pair();
+      const { sessionId } = await session(token);
+      const request = await actionInput(token, sessionId);
+      const siblingProcess = { ...panel, pid: 43, id: 'desktop:43:2' };
+      const otherApp = { ...panel, appId: secretTarget.appId, id: 'other-app' };
+      const page = { ...panel, kind: 'browser' as const, id: 'browser-page' };
+      const listed = [parent, otherApp, page, panel, siblingProcess];
+      vi.mocked(backend.targets).mockResolvedValueOnce(listed);
+      vi.mocked(backend.act).mockResolvedValueOnce({
+        effect: 'unconfirmed',
+        newWindowIds: [...listed.map(window => window.id), panel.id, 'vanished'],
+      });
+
+      const result = await call(token, 'act', request);
+      expect(result).toMatchObject({ state: 'executed', effect: 'unconfirmed' });
+      expect(result.newWindowCandidates).toEqual([{ targetId: panel.id }]);
+      expect(backend.targets).toHaveBeenLastCalledWith({ appIds: [parent.appId], browser: false });
+      expect(await call(token, 'action_status', { requestId: request.requestId })).not.toHaveProperty('newWindowCandidates');
+      expect(await call(token, 'act', request)).not.toHaveProperty('newWindowCandidates');
+      expect(backend.act).toHaveBeenCalledTimes(1);
+      expect(await readFile(join(directory, 'actions.json'), 'utf8')).not.toContain(panel.id);
+    });
+
+    it('discovers a panel after observing the original window even when the driver reported no events', async () => {
+      const { token } = await pair();
+      const { sessionId } = await session(token);
+      const request = await actionInput(token, sessionId);
+      const existing = { ...panel, id: 'already-open' };
+      const hidden: Target = { ...panel, id: 'hidden', offScreen: 'not-visible' };
+      const otherProcess = { ...panel, id: 'other-process', pid: 55 };
+      const notGranted = { ...panel, id: 'other-app', appId: secretTarget.appId };
+      let panelAppeared = false;
+      vi.mocked(backend.act).mockResolvedValueOnce({ effect: 'unconfirmed', previousWindowIds: [parent.id, existing.id] });
+      vi.mocked(backend.observe).mockImplementationOnce(async source => {
+        panelAppeared = true;
+        return observationOf(source, []);
+      });
+      vi.mocked(backend.targets).mockImplementationOnce(async () =>
+        panelAppeared ? [parent, panel, otherProcess, notGranted, existing, hidden] : [parent, existing],
+      );
+      const result = await call(token, 'act', { ...request, observe: { elementsOnly: true } });
+      expect(vi.mocked(backend.act).mock.calls[0]?.[5]).toMatchObject({ detectWindowChanges: true });
+      expect(result).toMatchObject({ state: 'executed', effect: 'unconfirmed', observation: { target: { id: parent.id } } });
+      expect(result.newWindowCandidates).toEqual([{ targetId: panel.id }]);
+      expect(JSON.stringify(result)).not.toContain(existing.id);
+      expect(await call(token, 'action_status', { requestId: request.requestId })).not.toHaveProperty('newWindowCandidates');
+      expect(await readFile(join(directory, 'actions.json'), 'utf8')).not.toContain(existing.id);
+    });
+
+    it('requires a complete baseline from the source window and an attached observation to infer candidates', async () => {
+      const { token } = await pair();
+      const { sessionId } = await session(token);
+      vi.mocked(backend.targets).mockResolvedValue([parent, panel]);
+      vi.mocked(backend.act).mockResolvedValueOnce({ effect: 'confirmed', previousWindowIds: [parent.id] });
+      expect(await call(token, 'act', await actionInput(token, sessionId))).not.toHaveProperty('newWindowCandidates');
+      expect(vi.mocked(backend.act).mock.calls[0]?.[5]).not.toHaveProperty('detectWindowChanges');
+      vi.mocked(backend.act).mockResolvedValueOnce({ effect: 'confirmed', previousWindowIds: ['unrelated-target'] });
+      const result = await call(token, 'act', { ...(await actionInput(token, sessionId)), observe: { elementsOnly: true } });
+      expect(result).not.toHaveProperty('newWindowCandidates');
+    });
+
+    it.each(['pause', 'stop', 'revoke', 'session_close'] as const)('discards hints when %s occurs during lookup', async command => {
+      const { token, clientId } = await pair();
+      const { sessionId } = await session(token);
+      const entered = deferred();
+      const release = deferred();
+      vi.mocked(backend.targets).mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return [panel];
+      });
+      const pending = call(token, 'act', { ...(await actionInput(token, sessionId)), observe: { elementsOnly: true } });
+      await entered.promise;
+      if (command === 'session_close') await call(token, command, { sessionId });
+      else if (command === 'revoke') await runtime.control({ command, clientId });
+      else await runtime.control({ command });
+      release.resolve();
+      const result = await pending;
+      expect(result.state).toBe('executed');
+      expect(result).not.toHaveProperty('newWindowCandidates');
+      expect(result).not.toHaveProperty('observation');
+      expect(result.observationError).toMatchObject({ code: 'cancelled' });
+    });
+
+    it.each(['unavailable', 'timeout'])('preserves the completed action when candidate lookup reports %s', async failure => {
+      const { token } = await pair();
+      const { sessionId } = await session(token);
+      const request = await actionInput(token, sessionId);
+      const gate = deferred();
+      vi.mocked(backend.targets).mockImplementationOnce(async () => {
+        if (failure === 'unavailable') throw new Error('Private diagnostic');
+        await gate.promise;
+        return [panel];
+      });
+      try {
+        const result = await call(token, 'act', request);
+        expect(result).toEqual(await call(token, 'action_status', { requestId: request.requestId }));
+        expect(result).toMatchObject({ state: 'executed', effect: 'unconfirmed' });
+        expect(result).not.toHaveProperty('error');
+        expect(result).not.toHaveProperty('newWindowCandidates');
+      } finally {
+        gate.resolve();
+      }
+    });
   });
 
   it('accepts cancellation while a queued action is still being persisted', async () => {
@@ -1889,12 +2040,13 @@ describe('Runtime authorization and execution', () => {
         await vi.waitFor(() => lastRequest());
         const request = lastRequest();
         expect(request).toMatchObject({ clientId, name: 'Limited', appIds: [target.appId], browser: false });
-        await expect(call(token, 'request_all_apps')).rejects.toMatchObject({ code: 'busy' });
+        const joined = call(token, 'request_all_apps');
         await runtime.control({ command: 'grant_all_apps', clientId, requestId: request.requestId });
         await expect(pending).resolves.toMatchObject({
           granted: true,
           authorization: { allApps: true, appIds: [], browser: false, foreground: true },
         });
+        await expect(joined).resolves.toEqual(await pending);
         expect(events.findLast(event => event.event === 'decision_finished')).toMatchObject({
           requestId: request.requestId,
           approved: true,
@@ -1902,6 +2054,47 @@ describe('Runtime authorization and execution', () => {
         // 已有全应用授权时不再询问。
         await expect(call(token, 'request_all_apps')).resolves.toMatchObject({ granted: true, alreadyGranted: true });
         expect(events.filter(event => event.event === 'grant_request')).toHaveLength(1);
+      });
+
+      it('continues the original task on the newly granted window after one correlated approval', async () => {
+        await runtime.control({ command: 'host_features', features: ['grant_request', 'grant_request_context'] });
+        const { token, clientId } = await pair('Limited', true, limited);
+        expect(await call(token, 'targets')).toEqual([target]);
+        expect(await call(token, 'capabilities')).toMatchObject({ grantRequestContext: true });
+        await expect(call(token, 'request_all_apps', { requestedAppId: 'fake\napp' })).rejects.toMatchObject({ code: 'invalid_request' });
+        expect(events.some(e => e.event === 'grant_request')).toBe(false);
+        const pending = call(token, 'request_all_apps', { requestedAppId: secretTarget.appId });
+        const concurrent = call(token, 'request_all_apps');
+        const request = lastRequest();
+        expect(request).toMatchObject({ allApps: false, requestedAppId: secretTarget.appId, clientId });
+        await runtime.control({ command: 'grant_allow', clientId: 'other', requestId: request.requestId });
+        expect(await call(token, 'targets')).toEqual([target]);
+        await runtime.control({ command: 'grant_allow', clientId, requestId: request.requestId });
+        await Promise.all([pending, concurrent]);
+        expect(await call(token, 'targets')).toEqual([target, secretTarget]);
+        const session = await call<{ sessionId: string }>(token, 'session_open', { targetId: secretTarget.id });
+        expect(await observation(token, session.sessionId)).toHaveProperty('snapshotId');
+        expect(await call(token, 'request_all_apps', { requestedAppId: secretTarget.appId })).toMatchObject({ alreadyGranted: true });
+        expect(events.filter(e => e.event === 'grant_request')).toHaveLength(1);
+      });
+
+      it('shares a storage error and ignores a late answer after a denied or expired task', async () => {
+        await runtime.control({ command: 'host_features', features: ['grant_request', 'grant_request_context'] });
+        const { token, clientId } = await pair('Limited', true, limited);
+        vi.spyOn(runtime.clients, 'grantAllApps').mockRejectedValueOnce(new CuError('unavailable', 'Could not save client authorization.'));
+        const saved = Promise.all([1, 2].map(() => expect(call(token, 'request_all_apps')).rejects.toMatchObject({ code: 'unavailable' })));
+        await runtime.control({ command: 'grant_allow', clientId, requestId: lastRequest().requestId });
+        await saved;
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const attempts = Promise.all(
+          [1, 2].map(() => expect(call(token, 'request_all_apps')).rejects.toMatchObject({ code: 'permission_denied' })),
+        );
+        const expired = lastRequest().requestId;
+        await vi.advanceTimersByTimeAsync(60_000);
+        await attempts;
+        await runtime.control({ command: 'grant_allow', clientId, requestId: expired });
+        expect(await call(token, 'targets')).toEqual([target]);
+        expect(events.filter(e => e.event === 'grant_request')).toHaveLength(2);
       });
 
       it('reports a denial, an expired request, a revoked client and a browser-only client', async () => {

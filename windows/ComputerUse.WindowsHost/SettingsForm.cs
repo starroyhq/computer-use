@@ -7,7 +7,8 @@ using System.Windows.Forms;
 
 namespace ComputerUse.WindowsHost;
 
-internal sealed record ClientInfo(string Id, string Name, IReadOnlyList<string> AppIds, bool AllApps, bool Browser, bool Foreground);
+internal sealed record ClientInfo(string Id, string Name, IReadOnlyList<string> AppIds, bool AllApps, bool Browser,
+    bool Foreground, IReadOnlyList<string>? Profiles = null, long? LastUsedAt = null);
 internal enum ClientGrantState { Idle, Pending, Succeeded, Failed, Missing, SaveFailed, Unconfirmed }
 
 /// <summary>设置窗口读取的托盘程序状态与可以执行的操作。</summary>
@@ -158,6 +159,20 @@ internal sealed class SettingsForm : Form
         if (!Visible) Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        // The title-bar X and Process.CloseMainWindow both send WM_CLOSE. WinForms
+        // can label the latter TaskManagerClosing. Neither ends the tray host's lifetime.
+        const int WM_CLOSE = 0x0010;
+        if (message.Msg == WM_CLOSE)
+        {
+            Hide();
+            message.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref message);
     }
 
     private void SelectPage(SettingsPage page)
@@ -658,7 +673,7 @@ internal sealed class SettingsForm : Form
     private static string PowerShellLiteral(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
 
     internal static string PairCommand(string root, string profile = "default") =>
-        CliCommand(root) + " pair --name 'My Agent' --profile " + PowerShellLiteral(profile);
+        CliCommand(root) + " connect --name 'My Agent' --profile " + PowerShellLiteral(profile);
 
     /// <summary>与配对和安装提示词使用相同 profile 的通用 JSON，不含凭据。</summary>
     internal static string StdioConfiguration(string root, string profile = "default") => JsonSerializer.Serialize(

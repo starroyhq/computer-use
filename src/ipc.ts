@@ -93,10 +93,18 @@ export class IpcClient implements RpcService {
       const socket = createConnection(this.path);
       let input = Buffer.alloc(0);
       let complete = false;
+      let sent = false;
       const fail = (error: Error) => {
         if (!complete) {
           complete = true;
-          reject(error);
+          reject(
+            sent && method === 'pair'
+              ? new CuError(
+                  'unknown_outcome',
+                  'Pairing was sent but its result could not be verified. Check Clients in the local app before pairing again.',
+                )
+              : error,
+          );
         }
         socket.destroy();
       };
@@ -110,7 +118,6 @@ export class IpcClient implements RpcService {
           ),
         ),
       );
-      let sent = false;
       // 连接建立前失败说明请求从未送达运行时，不属于结果不确定。
       const connectionError = () => {
         if (sent && method === 'act')

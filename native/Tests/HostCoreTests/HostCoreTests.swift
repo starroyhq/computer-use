@@ -221,7 +221,7 @@ final class HostCoreTests: XCTestCase {
         let features = try HostControl.encode("host_features", features: HostControl.features)
         let declared = try XCTUnwrap(JSONSerialization.jsonObject(with: features) as? [String: Any])
         XCTAssertEqual(declared["command"] as? String, "host_features")
-        XCTAssertEqual(declared["features"] as? [String], ["grant_request"])
+        XCTAssertEqual(declared["features"] as? [String], ["grant_request", "grant_request_context"])
         XCTAssertEqual(declared.count, 2)
         let deny = try HostControl.encode("grant_deny", clientID: "c", requestID: "r")
         XCTAssertEqual(deny.filter { $0 == 10 }.count, 1)

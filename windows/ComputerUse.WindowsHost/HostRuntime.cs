@@ -128,7 +128,7 @@ internal sealed class HostRuntime : IAsyncDisposable
     }
 
     /// <summary>本宿主支持、需要运行时知道的功能（Agent 发起的全应用授权请求）。</summary>
-    internal static readonly IReadOnlyList<string> Features = new[] { "grant_request" };
+    internal static readonly IReadOnlyList<string> Features = new[] { "grant_request", "grant_request_context" };
 
     internal Task SendControlAsync(string command, string? clientId = null, string? sessionId = null, bool? allApps = null, string? requestId = null,
         IReadOnlyList<string>? features = null)
@@ -142,15 +142,17 @@ internal sealed class HostRuntime : IAsyncDisposable
         return WriteWorkerAsync(JsonSerializer.Serialize(message));
     }
 
-    private async Task WriteWorkerAsync(string json)
+    private async Task WriteWorkerAsync(string json, Action? onWriteStarted = null)
     {
-        if (_closing || _process is null || _process.HasExited) throw new IOException("Runtime is not running.");
         if (Encoding.UTF8.GetByteCount(json) > MaxLineBytes) throw new IOException("Runtime request exceeds transport limit.");
         await _inputLock.WaitAsync();
         try
         {
-            await _process.StandardInput.WriteLineAsync(json);
-            await _process.StandardInput.FlushAsync();
+            if (_closing || _process is null || _process.HasExited) throw new IOException("Runtime is not running.");
+            var input = _process.StandardInput;
+            onWriteStarted?.Invoke();
+            await input.WriteLineAsync(json);
+            await input.FlushAsync();
         }
         finally { _inputLock.Release(); }
     }
@@ -251,6 +253,7 @@ internal sealed class HostRuntime : IAsyncDisposable
     private async Task HandleConnectionAsync(Guid connectionId, NamedPipeServerStream pipe, CancellationToken cancellation)
     {
         var act = false;
+        var pairingWriteStarted = false;
         var publicId = "";
         try
         {
@@ -278,7 +281,9 @@ internal sealed class HostRuntime : IAsyncDisposable
                     ["method"] = method, ["params"] = parameters
                 };
                 if (token is not null) workerRequest["token"] = token;
-                await WriteWorkerAsync(JsonSerializer.Serialize(workerRequest));
+                // Once a write starts, even a flush failure can follow a delivered pairing request.
+                await WriteWorkerAsync(JsonSerializer.Serialize(workerRequest),
+                    method == "pair" ? () => pairingWriteStarted = true : null);
                 var response = await completion.Task.WaitAsync(TimeSpan.FromSeconds(65), cancellation);
                 var hasResult = response.TryGetProperty("result", out var result);
                 var hasError = response.TryGetProperty("error", out var error);
@@ -292,10 +297,13 @@ internal sealed class HostRuntime : IAsyncDisposable
         catch (Exception error) when (error is not OperationCanceledException || !cancellation.IsCancellationRequested)
         {
             // 外部 cancellation 未触发时的取消只可能来自请求读取超时：请求尚未解析，不会送达运行时。
-            var code = error is FormatException or JsonException or KeyNotFoundException or InvalidOperationException
+            var code = pairingWriteStarted ? "unknown_outcome"
+                : error is FormatException or JsonException or KeyNotFoundException or InvalidOperationException
                 or OperationCanceledException ? "invalid_request"
                 : act ? "unknown_outcome" : "unavailable";
-            var message = code == "unknown_outcome"
+            var message = pairingWriteStarted
+                ? "Pairing may have reached the runtime. Check Clients in the local app before pairing again."
+                : code == "unknown_outcome"
                 ? "Connection failed after dispatch; query action_status with the original requestId before acting again."
                 : code == "invalid_request" ? "Malformed IPC request." : "Runtime unavailable.";
             try { await WriteResponseAsync(pipe, JsonSerializer.Serialize(new { id = publicId, error = new { code, message } }), cancellation); }

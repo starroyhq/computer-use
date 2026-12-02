@@ -18,8 +18,18 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
     private let placeholder = Form.note()
     private let fallbackFeedback = Form.note()
     private lazy var hint = Form.note(tr(.clientsHint))
-    private var rows: [ClientRecord] = []
-    private var cards: [ClientCardView] = []
+    private enum Row: Equatable {
+        case client(ClientRecord)
+        case unconfigured(Int)
+
+        var client: ClientRecord? {
+            if case let .client(record) = self { return record }
+            return nil
+        }
+    }
+    private let unconfiguredButton = NSButton()
+    private var showsUnconfigured = false
+    private var rows: [Row] = []
     private var rowHeights: [CGFloat] = []
     private var cardsByID: [String: ClientCardView] = [:]
     private var expanded: Set<String> = []
@@ -45,6 +55,13 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
         searchField.identifier = NSUserInterfaceItemIdentifier("clients-search")
         searchField.setAccessibilityLabel(tr(.clientsSearchPlaceholder))
         searchField.translatesAutoresizingMaskIntoConstraints = false
+
+        unconfiguredButton.identifier = NSUserInterfaceItemIdentifier("clients-unconfigured-toggle")
+        unconfiguredButton.isBordered = false
+        unconfiguredButton.alignment = .left
+        unconfiguredButton.imagePosition = .imageLeading
+        unconfiguredButton.target = self
+        unconfiguredButton.action = #selector(toggleUnconfigured)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("clients-column"))
         column.resizingMask = .autoresizingMask
@@ -88,15 +105,30 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
         let all = context.isRunning ? context.clients : []
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = query.isEmpty ? all : all.filter { Self.matches($0, query: query) }
+        let local = filtered.filter { $0.profiles?.isEmpty == false }.sorted {
+            ($0.lastUsedAt ?? .min) > ($1.lastUsedAt ?? .min)
+        }
+        let unknown = filtered.filter { $0.profiles == nil }
+        let unconfigured = filtered.filter { $0.profiles?.isEmpty == true }
+        var visible = (local + unknown).map(Row.client)
+        if !unconfigured.isEmpty && query.isEmpty {
+            visible.append(.unconfigured(unconfigured.count))
+        }
+        if showsUnconfigured || !query.isEmpty {
+            visible.append(contentsOf: unconfigured.map(Row.client))
+        }
 
         // 删掉的客户端不再保留展开状态；被搜索过滤掉的客户端保留，清空搜索后可恢复。
         expanded.formIntersection(Set(all.map(\.id)))
 
-        if filtered != rows {
+        if visible != rows {
             let origin = scroll.contentView.bounds.origin
-            rows = filtered
-            rebuildCards()
-            scroll.contentView.scroll(to: origin)
+            let structureChanged = rows.map { $0.client?.id } != visible.map { $0.client?.id }
+            rows = visible
+            if structureChanged {
+                rebuildCards()
+                scroll.contentView.scroll(to: origin)
+            }
         }
         if query != lastQuery {
             lastQuery = query
@@ -110,35 +142,49 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
     // MARK: 状态
 
     private func rebuildCards() {
-        cards.removeAll()
-        cardsByID.removeAll()
-        rowHeights = rows.map { expanded.contains($0.id) ? Self.expandedRowHeight : Self.collapsedRowHeight }
-        for client in rows {
+        let ids = Set(displayedClientIDs)
+        cardsByID = cardsByID.filter { ids.contains($0.key) }
+        rowHeights = rows.map(minimumHeight)
+        for id in ids where cardsByID[id] == nil {
             let card = ClientCardView()
-            card.onGrant = { [weak self] in self?.grant(client.id) }
-            card.onRevoke = { [weak self] in self?.revoke(client.id) }
-            card.onToggleAdvanced = { [weak self] in self?.toggleAdvanced(client.id) }
-            cards.append(card)
-            cardsByID[client.id] = card
+            card.onGrant = { [weak self] in self?.grant(id) }
+            card.onRevoke = { [weak self] in self?.revoke(id) }
+            card.onToggleAdvanced = { [weak self] in self?.toggleAdvanced(id) }
+            cardsByID[id] = card
         }
         table.reloadData()
     }
 
     private func updateCards() {
         let state = context.clientGrantState
-        for (index, client) in rows.enumerated() where index < cards.count {
-            cards[index].update(Self.presentation(client: client, state: state, isRunning: context.isRunning),
-                                expanded: expanded.contains(client.id))
+        for row in rows {
+            switch row {
+            case .client(let client):
+                cardsByID[client.id]?.update(Self.presentation(client: client, state: state, isRunning: context.isRunning),
+                                             expanded: expanded.contains(client.id))
+            case .unconfigured(let count):
+                unconfiguredButton.title = tr(.clientsUnconfigured, count)
+                unconfiguredButton.setAccessibilityExpanded(showsUnconfigured)
+                unconfiguredButton.image = NSImage(systemSymbolName: showsUnconfigured ? "chevron.down" : "chevron.right",
+                                                   accessibilityDescription: nil)
+            }
         }
         updateRowHeights()
+    }
+
+    private func minimumHeight(for row: Row) -> CGFloat {
+        guard let client = row.client else { return 28 }
+        if expanded.contains(client.id) { return Self.expandedRowHeight }
+        return client.profiles == nil ? Self.collapsedRowHeight : 80
     }
 
     private func updateRowHeights() {
         let columnWidth = table.tableColumns.first?.width ?? Self.contentWidth
         let width = columnWidth >= 200 ? columnWidth : Self.contentWidth
-        let measured = rows.enumerated().map { row, client in
-            let minimum = expanded.contains(client.id) ? Self.expandedRowHeight : Self.collapsedRowHeight
-            return max(minimum, cards[row].requiredHeight(forWidth: width))
+        let measured: [CGFloat] = rows.map { row in
+            let minimum = minimumHeight(for: row)
+            guard let client = row.client, let card = cardsByID[client.id] else { return minimum }
+            return max(minimum, card.requiredHeight(forWidth: width))
         }
         let changed = IndexSet(measured.indices.filter { row in
             row >= rowHeights.count || abs(rowHeights[row] - measured[row]) > 0.5
@@ -155,15 +201,18 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
     }
 
     /// 测试与快照使用的只读入口；不改变生产路径。
-    var displayedClientIDs: [String] { rows.map(\.id) }
+    var displayedClientIDs: [String] { rows.compactMap { $0.client?.id } }
 
     func cardView(for clientID: String) -> ClientCardView? { cardsByID[clientID] }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row >= 0, row < cards.count else { return nil }
-        return cards[row]
+        guard rows.indices.contains(row) else { return nil }
+        switch rows[row] {
+        case let .client(client): return cardsByID[client.id]
+        case .unconfigured: return unconfiguredButton
+        }
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
@@ -239,6 +288,11 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
         table.layoutSubtreeIfNeeded()
     }
 
+    @objc private func toggleUnconfigured() {
+        showsUnconfigured.toggle()
+        refresh()
+    }
+
     // MARK: 搜索
 
     func controlTextDidChange(_ notification: Notification) {
@@ -249,6 +303,7 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
         let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
         return [client.name, client.shortID, client.id].contains { $0.range(of: query, options: options) != nil }
             || (client.appIds ?? []).contains { $0.range(of: query, options: options) != nil }
+            || (client.profiles ?? []).contains { $0.range(of: query, options: options) != nil }
     }
 
     // MARK: 展示模型
@@ -261,13 +316,13 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
         if client.allApps == true {
             desktopSummary = tr(.clientsAllApps)
             desktopDetail = tr(.clientsAllApps)
-            badge = tr(.clientsAllApps)
+            badge = client.profiles != nil && client.hasAllAppsAccess ? tr(.clientsGrantAlready) : tr(.clientsAllApps)
         } else if !apps.isEmpty {
-            desktopSummary = tr(.clientsAppCount, apps.count)
+            desktopSummary = apps.count == 1 ? tr(.clientsOneApp) : tr(.clientsAppCount, apps.count)
             desktopDetail = apps.count <= 8
                 ? apps.joined(separator: ", ")
                 : apps.prefix(8).joined(separator: ", ") + "…"
-            badge = tr(.clientsBadgeRestricted, apps.count)
+            badge = tr(.clientsBadgeRestricted, desktopSummary)
         } else if client.browser == true {
             desktopSummary = tr(.clientsNo)
             desktopDetail = tr(.clientsNo)
@@ -279,17 +334,26 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
         }
         let browser = client.browser == true ? tr(.clientsYes) : tr(.clientsNo)
         let foreground = client.foreground == true ? tr(.clientsYes) : tr(.clientsNo)
-        let summary = tr(.clientsSummary, desktopSummary, browser, foreground)
+        let summary: String
+        if client.profiles == nil {
+            summary = tr(.clientsSummary, desktopSummary, browser, foreground)
+        } else {
+            var scope: [String] = []
+            if client.allApps != true && !apps.isEmpty { scope.append(desktopDetail) }
+            if client.hasDesktopAccess && client.browser == true { scope.append(tr(.clientsBrowser)) }
+            if client.foreground == true { scope.append(tr(.clientsForegroundInput)) }
+            summary = scope.joined(separator: " · ")
+        }
 
         let action: ClientCardPresentation.Action
         if client.hasAllAppsAccess {
-            action = .already
+            action = client.profiles == nil ? .status(tr(.clientsGrantAlready)) : .none
         } else if client.canGrantAllApps {
             action = .upgrade(title: tr(.clientsGrantAllApps), enabled: isRunning && !state.isPending)
         } else if client.browser == true && !client.hasDesktopAccess {
-            action = .browserOnly
+            action = .status(tr(.clientsGrantBrowserOnly))
         } else {
-            action = .unavailable
+            action = .none
         }
 
         var feedback = ""
@@ -317,6 +381,7 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
             tr(.clientsDetailLine, tr(.clientsDesktopApps), desktopDetail),
             tr(.clientsDetailLine, tr(.clientsBrowser), browser),
             tr(.clientsDetailLine, tr(.clientsForeground), foreground),
+            tr(.clientsDetailLine, tr(.clientsShortID), client.shortID),
             tr(.clientsDetailLine, tr(.clientsID), client.id),
         ].joined(separator: "\n")
 
@@ -324,6 +389,7 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
             id: client.id,
             name: client.name,
             shortID: client.shortID,
+            profiles: (client.profiles ?? []).joined(separator: ", "),
             badge: badge,
             summary: summary,
             action: action,
@@ -341,9 +407,8 @@ final class ClientsPane: PaneController, SettingsPaneView, NSSearchFieldDelegate
 struct ClientCardPresentation {
     enum Action {
         case upgrade(title: String, enabled: Bool)
-        case already
-        case browserOnly
-        case unavailable
+        case status(String)
+        case none
     }
 
     enum Tone {
@@ -353,6 +418,7 @@ struct ClientCardPresentation {
     let id: String
     let name: String
     let shortID: String
+    let profiles: String
     let badge: String
     let summary: String
     let action: Action
@@ -369,7 +435,7 @@ final class ClientCardView: NSView {
     private static let innerWidth = Form.pageWidth - 56 - 24
 
     private let nameLabel = NSTextField(labelWithString: "")
-    private let idLabel = NSTextField(labelWithString: "")
+    private let profileLabel = NSTextField(labelWithString: "")
     private let badgeLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
     private let grantButton = NSButton()
@@ -381,6 +447,7 @@ final class ClientCardView: NSView {
     private let revokeButton = NSButton()
     private let advancedPanel = NSStackView()
     private let content = NSStackView()
+    private let actionRow = NSStackView()
     private var contentWidth = ClientCardView.innerWidth
 
     var onGrant: (() -> Void)?
@@ -433,10 +500,8 @@ final class ClientCardView: NSView {
         nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        idLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        idLabel.textColor = .secondaryLabelColor
-        idLabel.lineBreakMode = .byTruncatingTail
-        idLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        profileLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        profileLabel.lineBreakMode = .byTruncatingTail
 
         badgeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
         badgeLabel.textColor = .secondaryLabelColor
@@ -497,19 +562,20 @@ final class ClientCardView: NSView {
         let headerSpacer = NSView()
         headerSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         headerSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        let header = NSStackView(views: [nameLabel, idLabel, headerSpacer, badgeLabel, advancedButton])
+        let header = NSStackView(views: [nameLabel, headerSpacer, badgeLabel, advancedButton])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
         header.detachesHiddenViews = true
 
-        let actionRow = NSStackView(views: [grantButton, statusLabel])
+        actionRow.addArrangedSubview(grantButton)
+        actionRow.addArrangedSubview(statusLabel)
         actionRow.orientation = .horizontal
         actionRow.alignment = .centerY
         actionRow.spacing = 8
         actionRow.detachesHiddenViews = true
 
-        for view in [header, summaryLabel, actionRow, feedbackLabel, advancedPanel] {
+        for view in [header, profileLabel, summaryLabel, actionRow, feedbackLabel, advancedPanel] {
             content.addArrangedSubview(view)
         }
         content.orientation = .vertical
@@ -523,6 +589,7 @@ final class ClientCardView: NSView {
             content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             content.topAnchor.constraint(equalTo: topAnchor, constant: 10),
             header.widthAnchor.constraint(equalTo: content.widthAnchor),
+            profileLabel.widthAnchor.constraint(equalTo: content.widthAnchor),
             summaryLabel.widthAnchor.constraint(equalTo: content.widthAnchor),
             actionRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             feedbackLabel.widthAnchor.constraint(equalTo: content.widthAnchor),
@@ -535,12 +602,14 @@ final class ClientCardView: NSView {
         setAccessibilityLabel("\(presentation.name) \(presentation.shortID)")
         nameLabel.stringValue = presentation.name
         nameLabel.toolTip = presentation.name
-        idLabel.stringValue = presentation.shortID
-        idLabel.toolTip = presentation.id
-        idLabel.identifier = NSUserInterfaceItemIdentifier("clients-id-\(presentation.id)")
+        profileLabel.isHidden = presentation.profiles.isEmpty
+        profileLabel.stringValue = presentation.profiles.isEmpty ? "" : tr(.clientsLocalProfiles, presentation.profiles)
+        profileLabel.toolTip = profileLabel.stringValue
+        profileLabel.identifier = NSUserInterfaceItemIdentifier("clients-profiles-\(presentation.id)")
         badgeLabel.stringValue = presentation.badge
         badgeLabel.identifier = NSUserInterfaceItemIdentifier("clients-badge-\(presentation.id)")
         summaryLabel.stringValue = presentation.summary
+        summaryLabel.isHidden = presentation.summary.isEmpty
         summaryLabel.toolTip = presentation.summary
         summaryLabel.identifier = NSUserInterfaceItemIdentifier("clients-summary-\(presentation.id)")
         statusLabel.identifier = NSUserInterfaceItemIdentifier("clients-status-\(presentation.id)")
@@ -569,21 +638,17 @@ final class ClientCardView: NSView {
             grantButton.toolTip = nil
             grantButton.setAccessibilityLabel("\(title) \(presentation.name) \(presentation.shortID)")
             statusLabel.isHidden = true
-        case .already:
+        case .status(let text):
             grantButton.isHidden = true
-            statusLabel.stringValue = tr(.clientsGrantAlready)
-            statusLabel.toolTip = nil
+            statusLabel.stringValue = text
+            statusLabel.toolTip = text
             statusLabel.isHidden = false
-        case .browserOnly:
-            grantButton.isHidden = true
-            statusLabel.stringValue = tr(.clientsGrantBrowserOnly)
-            statusLabel.toolTip = tr(.clientsGrantBrowserOnly)
-            statusLabel.isHidden = false
-        case .unavailable:
+        case .none:
             grantButton.isHidden = true
             statusLabel.stringValue = ""
             statusLabel.isHidden = true
         }
+        actionRow.isHidden = grantButton.isHidden && statusLabel.isHidden
         grantButton.identifier = NSUserInterfaceItemIdentifier("clients-grant-\(presentation.id)")
 
         advancedButton.state = expanded ? .on : .off

@@ -142,7 +142,7 @@ final class ConnectAccess {
     }
 
     static func pairCommand(paths: HostPaths, profile: String) -> String {
-        [paths.node.path, paths.cliScript.path, "pair", "--profile", profile, "--name", "My Agent"]
+        [paths.node.path, paths.cliScript.path, "connect", "--name", "My Agent", "--profile", profile]
             .map(shellLiteral).joined(separator: " ")
     }
 

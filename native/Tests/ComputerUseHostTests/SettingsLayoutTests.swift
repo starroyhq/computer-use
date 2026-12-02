@@ -275,9 +275,11 @@ final class SettingsLayoutTests: XCTestCase {
     private static func reachableRevoke(in pane: ClientsPane, table: NSTableView, clientID: String,
                                         file: StaticString = #filePath, line: UInt = #line) throws -> NSButton {
         pane.view.layoutSubtreeIfNeeded()
-        let row = try XCTUnwrap(pane.displayedClientIDs.firstIndex(of: clientID), file: file, line: line)
-        table.scrollRowToVisible(row)
         let card = try XCTUnwrap(pane.cardView(for: clientID), file: file, line: line)
+        let row = try XCTUnwrap((0..<table.numberOfRows).first {
+            pane.tableView(table, viewFor: nil, row: $0) === card
+        }, file: file, line: line)
+        table.scrollRowToVisible(row)
         // noteHeightOfRows updates the row rect before its view's animated frame. Wait for the
         // real table layout to settle so the regression measures clipping rather than animation.
         let deadline = Date().addingTimeInterval(2)
@@ -327,7 +329,11 @@ final class SettingsLayoutTests: XCTestCase {
                 XCTAssertEqual(alert.buttons[0].keyEquivalent, "", "Granting access must require an explicit choice")
                 XCTAssertEqual(alert.buttons[1].keyEquivalent, "\r")
                 XCTAssertTrue(alert.window.initialFirstResponder === alert.buttons[1])
-                let input = Timer(timeInterval: 0.1, repeats: false) { _ in
+                // Changing the test process to an accessory app activates asynchronously after other window tests.
+                // A synthetic Return posted before the modal becomes key is discarded by AppKit.
+                let input = Timer(timeInterval: 0.05, repeats: true) { timer in
+                    guard NSApp.isActive, alert.window.isKeyWindow, NSApp.modalWindow === alert.window else { return }
+                    timer.invalidate()
                     guard let key else { alert.buttons[0].performClick(nil); return }
                     guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                         windowNumber: alert.window.windowNumber, context: nil, characters: key,
@@ -444,8 +450,12 @@ final class SettingsLayoutTests: XCTestCase {
     }
 
     func testGrantRequestMessageShowsTheShortIdentityAndCurrentScope() throws {
-        let event = try HostEvent.parse(Data(#"{"event":"grant_request","requestId":"6f1c2a9e-3b4d-4c5e-8f70-112233445566","clientId":"c1d2e3f4-0000-4000-8000-000000000001","name":"Codex","appIds":["com.apple.TextEdit"],"browser":true}"#.utf8))
+        let event = try HostEvent.parse(Data(#"{"event":"grant_request","requestId":"6f1c2a9e-3b4d-4c5e-8f70-112233445566","clientId":"c1d2e3f4-0000-4000-8000-000000000001","name":"Codex","appIds":["com.apple.TextEdit"],"allApps":false,"requestedAppId":"com.apple.Notes","browser":true}"#.utf8))
         let empty = try HostEvent.parse(Data(#"{"event":"grant_request","requestId":"6f1c2a9e-3b4d-4c5e-8f70-112233445566","clientId":"c1d2e3f4-0000-4000-8000-000000000001","name":"Codex","appIds":[],"browser":true}"#.utf8))
+        let all = try HostEvent.parse(Data(#"{"event":"grant_request","requestId":"6f1c2a9e-3b4d-4c5e-8f70-112233445566","clientId":"test","name":"Codex","appIds":[],"allApps":true,"browser":false}"#.utf8))
+        XCTAssertEqual(HostApplication.grantDecisionCommand(for: event, allowed: true), "grant_allow")
+        XCTAssertEqual(HostApplication.grantDecisionCommand(for: empty, allowed: true), "grant_all_apps")
+        XCTAssertEqual(HostApplication.grantDecisionCommand(for: event, allowed: false), "grant_deny")
         for language in HostLanguage.allCases {
             HostLanguage.current = language
             let message = HostApplication.grantRequestMessage(event)
@@ -453,6 +463,8 @@ final class SettingsLayoutTests: XCTestCase {
             XCTAssertTrue(message.contains("c1d2e3f4"))
             XCTAssertFalse(message.contains("c1d2e3f4-0000"), "The dialog shows the same short ID as the Clients page")
             XCTAssertTrue(message.contains("com.apple.TextEdit"))
+            XCTAssertTrue(message.contains(tr(.approvalRequestedApp, "com.apple.Notes")))
+            XCTAssertTrue(HostApplication.grantRequestMessage(all).contains(tr(.approvalAllApps)))
             XCTAssertTrue(HostApplication.grantRequestMessage(empty).contains(tr(.approvalNone)))
         }
     }
@@ -462,16 +474,17 @@ final class SettingsLayoutTests: XCTestCase {
             HostLanguage.current = language
             let longID = "c1d2e3f4-0000-4000-8000-000000000001"
             let context = FakeContext.states()[1].1
-            context.clients[0] = ClientRecord(id: longID, name: "Codex", appIds: [], allApps: true, browser: false, foreground: true)
+            context.clients[0] = ClientRecord(id: longID, name: "Codex", appIds: [], allApps: true, browser: false, foreground: true, profiles: ["codex-work"])
             let pane = ClientsPane(context: context)
             _ = pane.view
             pane.refresh()
             let longCard = try XCTUnwrap(pane.cardView(for: longID))
-            let short = try XCTUnwrap(Self.view(in: longCard, id: "clients-id-\(longID)") as? NSTextField)
-            XCTAssertEqual(short.stringValue, "c1d2e3f4")
-            XCTAssertEqual(short.toolTip, longID)
+            let profile = try XCTUnwrap(Self.view(in: longCard, id: "clients-profiles-\(longID)") as? NSTextField)
+            XCTAssertEqual(profile.stringValue, tr(.clientsLocalProfiles, "codex-work"))
+            XCTAssertFalse(profile.isHidden)
             let scope = try XCTUnwrap(Self.view(in: longCard, id: "clients-scope-\(longID)") as? NSTextField)
             XCTAssertTrue(scope.stringValue.contains(longID))
+            XCTAssertTrue(scope.stringValue.contains(tr(.clientsDetailLine, tr(.clientsShortID), "c1d2e3f4")))
             XCTAssertTrue(scope.stringValue.contains(tr(.clientsAllApps)))
             let toggle = try XCTUnwrap(Self.view(in: longCard, id: "clients-advanced-toggle-\(longID)") as? NSButton)
             let panel = try XCTUnwrap(Self.view(in: longCard, id: "clients-advanced-panel-\(longID)"))
@@ -481,7 +494,7 @@ final class SettingsLayoutTests: XCTestCase {
             XCTAssertTrue(scope.stringValue.contains(tr(.clientsDesktopApps)))
 
             let restrictedBadge = try XCTUnwrap(Self.view(in: try XCTUnwrap(pane.cardView(for: "2")), id: "clients-badge-2") as? NSTextField)
-            XCTAssertEqual(restrictedBadge.stringValue, tr(.clientsBadgeRestricted, 2))
+            XCTAssertEqual(restrictedBadge.stringValue, tr(.clientsBadgeRestricted, tr(.clientsAppCount, 2)))
             let restrictedScope = try XCTUnwrap(Self.view(in: try XCTUnwrap(pane.cardView(for: "2")), id: "clients-scope-2") as? NSTextField)
             XCTAssertTrue(restrictedScope.stringValue.contains("com.apple.TextEdit"), restrictedScope.stringValue)
             XCTAssertTrue(restrictedScope.stringValue.contains("com.apple.Notes"), restrictedScope.stringValue)
@@ -528,6 +541,44 @@ final class SettingsLayoutTests: XCTestCase {
         pane.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
         XCTAssertFalse(try XCTUnwrap(Self.view(in: try XCTUnwrap(pane.cardView(for: "2")), id: "clients-advanced-panel-2")).isHidden,
                        "Filtering out and restoring a client preserves its expanded scope")
+    }
+
+    func testLocalProfilesOrderAndUnconfiguredDisclosureKeepClientIdentitiesSeparate() throws {
+        for language in HostLanguage.allCases {
+            HostLanguage.current = language
+            let context = FakeContext()
+            let recent = ClientRecord(id: "same-id-A", name: "Agent", appIds: ["app-a"], profiles: ["alpha", "work"], lastUsedAt: 42)
+            let older = ClientRecord(id: "same-id-B", name: "Agent", appIds: ["app-b"], profiles: ["beta"], lastUsedAt: 17)
+            let missing = ClientRecord(id: "same-id-C", name: "Agent", appIds: ["app-c"], profiles: [], lastUsedAt: 99)
+            let unknown = ClientRecord(id: "legacy", name: "Agent", appIds: ["legacy-app"])
+            context.clients = [missing, unknown, older, recent]
+            let pane = ClientsPane(context: context, confirmRevoke: { $0.id == missing.id })
+            let (window, table) = try Self.hostClientPane(pane)
+            defer { window.orderOut(nil) }
+            XCTAssertEqual(pane.displayedClientIDs, [recent.id, older.id, unknown.id])
+            let group = try XCTUnwrap(table.view(atColumn: 0, row: 3, makeIfNecessary: true) as? NSButton)
+            XCTAssertEqual(group.title, tr(.clientsUnconfigured, 1))
+            group.performClick(nil)
+            XCTAssertEqual(pane.displayedClientIDs, [recent.id, older.id, unknown.id, missing.id])
+            group.performClick(nil)
+
+            let search = try XCTUnwrap(Self.view(in: pane.view, id: "clients-search") as? NSSearchField)
+            for (query, ids) in [("WORK", [recent.id]), ("same-id-", [recent.id, older.id, missing.id]), ("app-c", [missing.id])] {
+                search.stringValue = query
+                pane.refresh()
+                XCTAssertEqual(pane.displayedClientIDs, ids)
+            }
+            let hiddenCard = try XCTUnwrap(pane.cardView(for: missing.id))
+            try XCTUnwrap(Self.view(in: hiddenCard, id: "clients-advanced-toggle-\(missing.id)") as? NSButton).performClick(nil)
+            search.stringValue = ""
+            pane.refresh()
+            XCTAssertNil(pane.cardView(for: missing.id), "Clearing search restores the collapsed group")
+            group.performClick(nil)
+            let revealed = try XCTUnwrap(pane.cardView(for: missing.id))
+            XCTAssertFalse(try XCTUnwrap(Self.view(in: revealed, id: "clients-advanced-panel-\(missing.id)")).isHidden)
+            try Self.reachableRevoke(in: pane, table: table, clientID: missing.id).performClick(nil)
+            XCTAssertEqual(context.revokeRequests, [missing.id])
+        }
     }
 
     func testRevokeRequiresConfirmationAndCallsContext() throws {
@@ -637,6 +688,11 @@ final class SettingsLayoutTests: XCTestCase {
             let context = FakeContext.states()[1].1
             context.serviceState = .paused
             context.serviceStatus = tr(.statusPaused)
+            context.clients[0] = ClientRecord(id: "1", name: "Codex", allApps: true, foreground: true,
+                                              profiles: ["codex-work"], lastUsedAt: 200)
+            context.clients[1] = ClientRecord(id: "2", name: "Restricted Agent", appIds: ["com.apple.TextEdit"],
+                                              profiles: ["editor"], lastUsedAt: 100)
+            context.clients[2] = ClientRecord(id: "3", name: "Browser", browser: true, profiles: [])
             let controller = SettingsWindowController(context: context)
             let window = try XCTUnwrap(controller.window)
             window.appearance = NSAppearance(named: .aqua)
@@ -660,7 +716,8 @@ final class SettingsLayoutTests: XCTestCase {
                 ("failed", .failed("2", "unavailable")), ("unconfirmed", .unconfirmed("2")), ("success", .succeeded("2"))]
             for (name, state) in states {
                 if name == "success" {
-                    context.clients[1] = ClientRecord(id: "2", name: "Restricted Agent", appIds: [], allApps: true, browser: false, foreground: true)
+                    context.clients[1] = ClientRecord(id: "2", name: "Restricted Agent", appIds: [], allApps: true,
+                                                     browser: false, foreground: true, profiles: ["editor"], lastUsedAt: 100)
                 }
                 context.clientGrantState = state
                 controller.tabs.refreshAll()

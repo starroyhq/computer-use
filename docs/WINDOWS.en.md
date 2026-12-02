@@ -32,7 +32,7 @@ Either way, runtime components are bundled; build tools are not required to run 
 
 ## Connect an agent with an installation prompt
 
-On the app's Connect page, choose **Copy setup prompt** and paste the prompt into your agent so it can install the Skill and connect. You approve system permissions and the first pairing locally. Your agent can reuse a valid profile it already owns.
+On the app's Connect page, choose **Copy setup prompt** and paste the prompt into your agent so it can install the Skill and connect. You approve system permissions and the first pairing locally. Later conversations reuse the Agent’s bound profile. A task that needs broader desktop access can open a single approval dialog in the tray App.
 
 Expand **Advanced connection** to choose a profile, copy pairing commands and stdio MCP configuration, or enable local HTTP MCP. If you leave the profile blank, the agent chooses and records its own. If you specify a name, the installation prompt, pairing command and MCP configuration use it. Copied content contains no pairing credentials. From the package folder, `bin\node.exe runtime\cli.js skill prompt` also prints the setup prompt.
 
@@ -82,7 +82,7 @@ node scripts/package-windows.mjs --arch x64 --verify-only
 
 For ARM64, replace `x64` with `arm64` and use the `Computer Use Windows ARM64` output directory. Windows 10 ARM64 builds and verifies native ARM64 components. Building or verifying an x64 package on an ARM64 host requires Windows 11 (build 22000 or later) for x64 emulation; the script fails early with an explanation otherwise. An x64 host cannot build ARM64 packages. Omitting `--arch` selects the current Node architecture.
 
-Packaging downloads pinned Node 24.21.0 and Cua Driver 0.47.8 artifacts, checks official manifests and pinned SHA-256 values, and installs production dependencies for the selected architecture from the lockfile. It checks host, Node, driver and native SDK architecture and loads the SDK. License files are retained. The bundled CLI is `bin\node.exe runtime\cli.js`; no global Node is required. Quitting the tray stops the service and input. Do not replace a running package. Component checks do not establish desktop screenshot or input correctness.
+Packaging downloads pinned Node 24.21.0 and Cua Driver 0.71.1 artifacts, checks official manifests and pinned SHA-256 values, and installs production dependencies for the selected architecture from the lockfile. It checks host, Node, driver and native SDK architecture and loads the SDK. License files are retained. The bundled CLI is `bin\node.exe runtime\cli.js`; no global Node is required. Quitting the tray stops the service and input. Do not replace a running package. Component checks do not establish desktop screenshot or input correctness.
 
 The installer is built from the verified portable folder above and requires [Inno Setup](https://jrsoftware.org/isinfo.php) 7.0.2 or later: Simplified Chinese became an official language in that release, and Inno Setup 6 does not include it by default. The script looks for an `ISCC.exe` with Simplified Chinese in `Inno Setup 7`, then `Inno Setup 6`, under Program Files and the current user's programs folder; set `INNO_SETUP_COMPILER` to use another path:
 
@@ -114,7 +114,7 @@ Since v0.6.0, new pairings grant all desktop applications through one initial ap
 
 ```powershell
 Set-Location '.\artifacts\Computer Use Windows x64' # Installed copy or supplied ZIP: enter the install or extracted folder instead
-& .\bin\node.exe .\runtime\cli.js pair --profile codex --name 'Codex'
+& .\bin\node.exe .\runtime\cli.js connect --profile codex --name 'Codex'
 ```
 
 Approve all applications in the tray. New apps, windows and host restarts need no further approval. Pairing includes foreground permission, but sessions remain in the background by default and foreground must be requested explicitly, without automatic fallback. Revocation, Pause/Resume and Emergency Stop remain available. Existing pairings keep their original scope; see [Usage](USAGE.md#配对范围--pairing-scope) to change it.

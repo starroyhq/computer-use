@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolResult, WindowStateOutput } from '@trycua/cua-driver';
 import { CuaBackend, type CuaConnection } from './cua.js';
-import type { Target } from '../contracts.js';
+import type { Action, Target } from '../contracts.js';
 import type { NativeHelper, PasteSession } from '../native-helper.js';
 
 const target: Target = { id: 'desktop:42:19', kind: 'desktop', appId: 'test.fixture', title: 'Fixture', pid: 42, windowId: 19 };
@@ -29,8 +29,8 @@ function fixture() {
   };
   const client = {
     metadata: vi.fn<CuaConnection['metadata']>(async () => ({
-      driverVersion: '0.47.8',
-      contractVersion: '0.8.0',
+      driverVersion: '0.71.1',
+      contractVersion: '0.9.0',
       toolsListSchemaVersion: '1',
       capabilityVersion: '1',
       mcpProtocolVersion: '2025-06-18',
@@ -143,6 +143,35 @@ describe('Cua socket adapter', () => {
       ],
     });
     expect(await backend.targets({ appIds: ['test.fixture'], browser: false })).toEqual([target]);
+  });
+
+  it('excludes the macOS sharing indicator at discovery, observation and dispatch', async () => {
+    const { client, backend } = fixture();
+    const observation = await backend.observe(target);
+    client.getWindowState.mockClear();
+    const sameWindow = { windowId: 19n, pid: 42, appName: 'Fixture', title: '', bounds, isOnScreen: true, layer: 0 };
+    client.listWindows.mockResolvedValue({
+      windows: [
+        { ...sameWindow, kind: 'window_sharing_indicator' },
+        { ...sameWindow, windowId: 20n, kind: 'application_dialog' },
+      ],
+    });
+    for (const grant of [
+      { appIds: ['test.fixture'], browser: false },
+      { appIds: [], allApps: true, browser: false },
+    ]) {
+      expect((await backend.targets(grant)).map(item => item.windowId)).toEqual([20]);
+    }
+    for (const options of [undefined, { pixels: false }]) {
+      await expect(backend.observe(target, options)).rejects.toMatchObject({ code: 'not_found' });
+    }
+    await expect(
+      backend.act(observation, { type: 'key', keys: ['tab'] }, 'background', new AbortController().signal),
+    ).rejects.toMatchObject({
+      code: 'stale_snapshot',
+    });
+    expect(client.getWindowState).not.toHaveBeenCalled();
+    expect(client.callTool).not.toHaveBeenCalled();
   });
 
   it('never lists or observes the Computer Use app itself, even when the driver lists it as running', async () => {
@@ -762,6 +791,34 @@ describe('Cua socket adapter', () => {
     expect(client.callTool.mock.calls.map(([tool]) => tool)).toEqual(['type_text', 'type_text']);
   });
 
+  it.each([
+    { errorCode: 'target_occluded', action: { type: 'click', point: { x: 22, y: 30 } }, hint: 'popup' },
+    { errorCode: 'window_not_key', action: { type: 'key', keys: ['tab'] }, hint: 'dialog' },
+  ] satisfies { errorCode: string; action: Action; hint: string }[])(
+    'requires an explicit refusal before reporting $errorCode as undelivered',
+    async ({ errorCode, action, hint }) => {
+      const { backend, client } = fixture();
+      const signal = new AbortController().signal;
+      const result = { ...success(), isError: true, errorCode };
+      client.callTool.mockResolvedValueOnce({
+        ...result,
+        structuredJson: JSON.stringify({ code: errorCode, effect: 'refused', hint: 'private driver diagnostic' }),
+      });
+      const refusal = backend.act(await backend.observe(target), action, 'background', signal);
+      await expect(refusal).rejects.toMatchObject({
+        code: 'background_unavailable',
+        message: expect.stringContaining(hint),
+      });
+      await expect(refusal).rejects.not.toHaveProperty('message', expect.stringContaining('private driver diagnostic'));
+      client.callTool.mockResolvedValueOnce(result);
+      await expect(backend.act(await backend.observe(target), action, 'background', signal)).rejects.toMatchObject({
+        code: 'unknown_outcome',
+        settled: true,
+      });
+      expect(client.callTool).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it.each([1, 2, 3] as const)('returns completed but unconfirmed effect %s without interrupting the backend', async effect => {
     const { client, backend } = fixture();
     client.callTool.mockResolvedValue({ ...success(), action: { effect, route: 1 } });
@@ -771,6 +828,107 @@ describe('Cua socket adapter', () => {
     await expect(
       backend.act(await backend.observe(target), { type: 'key', keys: ['tab'] }, 'background', new AbortController().signal),
     ).resolves.toEqual({ effect: 'unconfirmed' });
+  });
+
+  it.each([
+    { type: 'click', elementId: 's1:1' },
+    { type: 'key', keys: ['cmd', 'o'] },
+  ] satisfies Action[])('keeps only bounded same-process window IDs reported during a macOS $type', async action => {
+    const { client, backend } = fixture();
+    const windows = Array.from({ length: 10 }, (_, i) => ({ pid: 42, window_id: 20 + i, title: 'private title' }));
+    client.callTool.mockResolvedValue({
+      ...success(),
+      action: { effect: 2, route: 0 },
+      structuredJson: JSON.stringify({
+        earlier_new_windows: [{ pid: 42, window_id: 99 }],
+        new_windows: [
+          null,
+          { window_id: 6 },
+          { pid: 99, window_id: 9 },
+          { pid: '42', window_id: 8 },
+          { pid: 42, window_id: '7' },
+          { pid: 42, window_id: -1 },
+          { pid: 42, window_id: 1.5 },
+          { pid: 42, window_id: 2 ** 32 },
+          { pid: 42, window_id: 19 },
+          windows[0],
+          ...windows,
+        ],
+      }),
+    });
+    const result = await backend.act(await backend.observe(target), action, 'background', new AbortController().signal);
+    expect(result).toEqual({ effect: 'unconfirmed', newWindowIds: windows.slice(0, 8).map(w => `desktop:42:${w.window_id}`) });
+  });
+
+  it('ignores malformed, delayed and unrelated input diagnostics', async () => {
+    const { client, backend } = fixture();
+    const signal = new AbortController().signal;
+    const key: Action = { type: 'key', keys: ['cmd', 'o'] };
+    const windows = [{ pid: 42, window_id: 20 }];
+    for (const structuredJson of ['{', JSON.stringify({ earlier_new_windows: windows }), JSON.stringify({ new_windows: windows[0] })]) {
+      client.callTool.mockResolvedValueOnce({ ...success(), structuredJson });
+      await expect(backend.act(await backend.observe(target), key, 'background', signal)).resolves.toEqual({ effect: 'confirmed' });
+    }
+    client.callTool.mockResolvedValueOnce({ ...success(), structuredJson: JSON.stringify({ new_windows: windows }) });
+    await expect(backend.act(await backend.observe(target), { type: 'type', text: 'sample' }, 'background', signal)).resolves.toEqual({
+      effect: 'confirmed',
+    });
+  });
+
+  it.each([
+    { type: 'click', elementId: 's1:1' },
+    { type: 'key', keys: ['cmd', 'o'] },
+  ] satisfies Action[])('collects existing window IDs during final $type validation with no extra enumeration', async action => {
+    const { client, backend } = fixture();
+    const observation = await backend.observe(target);
+    const own = { windowId: 19n, pid: 42, appName: 'Fixture', title: 'private title', bounds, isOnScreen: true };
+    client.listWindows.mockClear().mockResolvedValue({
+      windows: [
+        own,
+        { ...own, windowId: 20n, isOnScreen: false, minimized: true },
+        { ...own, windowId: 20n, isOnScreen: false, minimized: true },
+        { ...own, windowId: 21n, kind: 'window_sharing_indicator' },
+        { ...own, windowId: 22n, layer: 101 },
+        { ...own, windowId: 23n, pid: 99 },
+        { ...own, windowId: 2n ** 32n },
+      ],
+    });
+    const result = await backend.act(observation, action, 'background', new AbortController().signal, undefined, {
+      detectWindowChanges: true,
+    });
+    expect(result).toEqual({ effect: 'confirmed', previousWindowIds: [target.id, 'desktop:42:20'] });
+    expect(client.listWindows).toHaveBeenCalledTimes(1);
+    expect(client.listWindows.mock.calls[0]?.[0]).toEqual({ pid: 42, onScreenOnly: false });
+  });
+
+  it('omits a baseline when existing window identities are incomplete or exceed the limit', async () => {
+    const { client, backend } = fixture();
+    const own = { windowId: 19n, pid: 42, appName: 'Fixture', title: '', bounds, isOnScreen: true };
+    const unowned = { windowId: 20n, appName: 'Fixture', title: '', bounds, isOnScreen: true };
+    for (const windows of [
+      [own, unowned],
+      [own, ...Array.from({ length: 256 }, (_, i) => ({ ...own, windowId: BigInt(20 + i) }))],
+    ]) {
+      client.listWindows.mockResolvedValue({ windows });
+      const outcome = await backend.act(
+        await backend.observe(target),
+        { type: 'key', keys: ['cmd', 'o'] },
+        'background',
+        new AbortController().signal,
+        undefined,
+        { detectWindowChanges: true },
+      );
+      expect(outcome).toEqual({ effect: 'confirmed' });
+    }
+    const observation = await backend.observe(target);
+    client.listWindows.mockRejectedValue(new Error('enumeration failed'));
+    client.callTool.mockClear();
+    await expect(
+      backend.act(observation, { type: 'key', keys: ['cmd', 'o'] }, 'background', new AbortController().signal, undefined, {
+        detectWindowChanges: true,
+      }),
+    ).rejects.toMatchObject({ code: 'unavailable' });
+    expect(client.callTool).not.toHaveBeenCalled();
   });
 
   it('does not infer evidence from a result with no action metadata and rejects an explicit refusal', async () => {
@@ -1408,9 +1566,10 @@ describe('Cua socket adapter', () => {
       for (const mode of ['background', 'foreground'] as const) {
         client.callTool.mockClear();
         const observation = await backend.observe(target);
-        await expect(backend.act(observation, { type: 'menu', path: ['File', 'Export', 'PDF…'] }, mode, signal())).resolves.toEqual({
-          effect: 'confirmed',
-        });
+        const context = mode === 'background' ? { detectWindowChanges: true } : undefined;
+        await expect(
+          backend.act(observation, { type: 'menu', path: ['File', 'Export', 'PDF…'] }, mode, signal(), undefined, context),
+        ).resolves.toEqual(context ? { effect: 'confirmed', previousWindowIds: [target.id] } : { effect: 'confirmed' });
         expect(sent(client)).toEqual([
           ['invoke_menu', { pid: 42, window_id: 19, session: expect.any(String), path: ['File', 'Export', 'PDF…'] }],
         ]);

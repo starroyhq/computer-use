@@ -11,6 +11,11 @@ internal sealed class ClientsPane : VerticalStack
     private readonly Func<string, string, bool> _confirmGrant;
     private readonly Func<string, string, bool> _confirmRevoke;
     private readonly VerticalStack _cards = new();
+    private readonly FlowLayoutPanel _otherActions;
+    private int _otherHeaderAt = -1;
+    private bool _showOther;
+    private bool _updatingCards;
+    private bool _refreshRequested;
     private readonly Label _placeholder = Note();
     private readonly Dictionary<string, ClientCard> _cardsById = new(StringComparer.Ordinal);
     private readonly HashSet<string> _expanded = new(StringComparer.Ordinal);
@@ -26,6 +31,7 @@ internal sealed class ClientsPane : VerticalStack
     };
     internal IReadOnlyList<string> DisplayedClientIds => _displayedIds;
     internal Label FallbackFeedback { get; } = Note();
+    internal Button OtherClientsButton { get; } = Button(Msg.ClientsOtherConnections);
 
     internal ClientsPane(ISettingsHost host, Func<string, string, bool> confirmGrant,
         Func<string, string, bool> confirmRevoke, Action connect)
@@ -44,6 +50,9 @@ internal sealed class ClientsPane : VerticalStack
         Add(Actions(add));
         Add(SearchField);
         Add(_cards);
+        OtherClientsButton.Name = "clients-other-toggle";
+        OtherClientsButton.Click += (_, _) => { _showOther = !_showOther; Refresh(); };
+        _otherActions = Actions(OtherClientsButton);
         _placeholder.Name = "clients-placeholder";
         Add(_placeholder);
         FallbackFeedback.Name = "clients-grant-feedback";
@@ -61,6 +70,7 @@ internal sealed class ClientsPane : VerticalStack
             // Filtered cards are detached from Controls and still owned here.
             foreach (var card in _cardsById.Values) card.Dispose();
             _cardsById.Clear();
+            _otherActions.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -68,16 +78,42 @@ internal sealed class ClientsPane : VerticalStack
     public override void Refresh()
     {
         if (IsDisposed) return;
+        // Creating a native control can deliver another activation or host snapshot before it returns.
+        // Reconcile the latest snapshot after the current card update completes.
+        _refreshRequested = true;
+        if (_updatingCards) return;
+        _updatingCards = true;
+        try
+        {
+            while (_refreshRequested && !IsDisposed)
+            {
+                _refreshRequested = false;
+                RefreshCards();
+            }
+        }
+        finally { _updatingCards = false; }
+    }
+
+    private void RefreshCards()
+    {
         var all = _host.IsRunning ? _host.Clients : Array.Empty<ClientInfo>();
         var ids = all.Select(client => client.Id).ToHashSet(StringComparer.Ordinal);
         if (_revision != _host.GrantRevision)
         {
             _feedbackOwners.Clear();
+            _showOther = false;
             _revision = _host.GrantRevision;
         }
         _expanded.IntersectWith(ids);
         var query = SearchField.Text.Trim();
-        var visible = all.Where(client => query.Length == 0 || Matches(client, query)).ToArray();
+        var matching = all.Where(client => query.Length == 0 || Matches(client, query)).ToArray();
+        var primary = matching.Where(client => client.Profiles is not { Count: 0 })
+            .OrderByDescending(client => client.Profiles is { Count: > 0 })
+            .ThenByDescending(client => client.Profiles is { Count: > 0 } ? client.LastUsedAt : null).ToArray();
+        var other = matching.Where(client => client.Profiles is { Count: 0 }).ToArray();
+        var showHeader = query.Length == 0 && other.Length > 0;
+        var visibleOther = !showHeader || _showOther ? other : Array.Empty<ClientInfo>();
+        var visible = primary.Concat(visibleOther).ToArray();
         // This must use the complete list, including cards hidden by search.
         var pending = HasPendingGrant();
         SuspendLayout();
@@ -86,8 +122,10 @@ internal sealed class ClientsPane : VerticalStack
         {
             foreach (var client in all)
             {
-                var state = _host.GrantState(client.Id);
-                if (state != ClientGrantState.Idle) _feedbackOwners[client.Id] = client.Name;
+                if (_host.GrantState(client.Id) != ClientGrantState.Idle) _feedbackOwners[client.Id] = client.Name;
+            }
+            foreach (var client in visible)
+            {
                 if (!_cardsById.TryGetValue(client.Id, out var card))
                 {
                     var id = client.Id;
@@ -97,7 +135,7 @@ internal sealed class ClientsPane : VerticalStack
                     card.AdvancedButton.Click += (_, _) => ToggleAdvanced(id);
                     _cardsById.Add(id, card);
                 }
-                card.Update(client, state, _host.IsRunning, _host.IsBusy, pending, _expanded.Contains(client.Id));
+                card.Update(client, _host.GrantState(client.Id), _host.IsRunning, _host.IsBusy, pending, _expanded.Contains(client.Id));
             }
             foreach (var id in _cardsById.Keys.Where(id => !ids.Contains(id)).ToArray())
             {
@@ -106,18 +144,24 @@ internal sealed class ClientsPane : VerticalStack
                 removed.Dispose();
             }
             var next = visible.Select(client => client.Id).ToArray();
-            if (!_displayedIds.SequenceEqual(next, StringComparer.Ordinal))
+            var headerAt = showHeader ? primary.Length : -1;
+            OtherClientsButton.Text = L10n.F(Msg.ClientsOtherConnections, other.Length) + (_showOther ? " ▴" : " ▾");
+            OtherClientsButton.AccessibleDescription = L10n.T(_showOther ? Msg.DetailsExpanded : Msg.DetailsCollapsed);
+            if (_otherHeaderAt != headerAt || !_displayedIds.SequenceEqual(next, StringComparer.Ordinal))
             {
                 _cards.Controls.Clear();
                 _cards.RowStyles.Clear();
                 _cards.RowCount = 0;
-                foreach (var id in next) _cards.Add(_cardsById[id]);
+                foreach (var client in primary) _cards.Add(_cardsById[client.Id]);
+                if (showHeader) _cards.Add(_otherActions);
+                foreach (var client in visibleOther) _cards.Add(_cardsById[client.Id]);
+                _otherHeaderAt = headerAt;
                 _displayedIds = next;
             }
-            _cards.Visible = next.Length > 0;
+            _cards.Visible = next.Length > 0 || showHeader;
             _placeholder.Text = !_host.IsRunning ? L10n.T(Msg.ClientsNotRunning)
                 : all.Count == 0 ? L10n.T(Msg.ClientsEmpty)
-                : next.Length == 0 ? L10n.T(Msg.ClientsNoMatches) : "";
+                : matching.Length == 0 ? L10n.T(Msg.ClientsNoMatches) : "";
             _placeholder.Visible = _placeholder.Text.Length > 0;
             SearchField.Enabled = _host.IsRunning && all.Count > 0;
             RefreshFallback(ids);
@@ -197,6 +241,7 @@ internal sealed class ClientsPane : VerticalStack
 
     private static bool Matches(ClientInfo client, string query) =>
         new[] { client.Name, client.Id, HostApplication.ShortId(client.Id) }
+            .Concat(client.Profiles ?? Array.Empty<string>())
             .Concat(client.AppIds).Concat(client.AppIds.Select(SettingsForm.DisplayAppId))
             .Any(value => CultureInfo.CurrentCulture.CompareInfo.IndexOf(value, query,
                 CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) >= 0);
@@ -247,7 +292,8 @@ internal sealed class ClientCard : VerticalStack
     internal string ClientId { get; }
     internal Button GrantButton { get; } = ClientsPane.Button(Msg.ClientsGrantAllApps, ButtonTone.Primary);
     internal Label StatusLabel { get; } = ClientsPane.Note();
-    internal Label SummaryLabel { get; } = ClientsPane.Note();
+    internal Label ProfilesLabel { get; } = ClientsPane.Note();
+    private readonly Label _additionalAccess = ClientsPane.Note();
     internal Label IdLabel { get; } = ClientsPane.Note();
     internal Label ScopeLabel { get; } = ClientsPane.Note();
     internal Label FeedbackLabel { get; } = ClientsPane.Note();
@@ -268,9 +314,9 @@ internal sealed class ClientCard : VerticalStack
         _name.Font = UiStyle.SectionFont;
         _name.ForeColor = UiStyle.Text;
         IdLabel.Name = "clients-id-" + clientId;
+        ProfilesLabel.Name = "clients-profiles-" + clientId;
         BadgeLabel.Name = "clients-badge-" + clientId;
         BadgeLabel.ForeColor = UiStyle.Accent;
-        SummaryLabel.Name = "clients-summary-" + clientId;
         GrantButton.Name = "clients-grant-" + clientId;
         StatusLabel.Name = "clients-status-" + clientId;
         AdvancedButton.Name = "clients-advanced-toggle-" + clientId;
@@ -279,14 +325,15 @@ internal sealed class ClientCard : VerticalStack
         _advanced.Name = "clients-advanced-" + clientId;
         RevokeButton.Name = "clients-revoke-" + clientId;
         _restrictedNote.Text = L10n.T(Msg.ClientsRestrictedNote);
+        _advanced.Add(IdLabel);
         _advanced.Add(ScopeLabel);
         _advanced.Add(_restrictedNote);
         _advanced.Add(ClientsPane.Actions(RevokeButton));
         Add(_name);
-        Add(IdLabel);
+        Add(ProfilesLabel);
         Add(BadgeLabel);
-        Add(SummaryLabel);
         Add(StatusLabel);
+        Add(_additionalAccess);
         Add(ClientsPane.Actions(GrantButton, AdvancedButton));
         Add(FeedbackLabel);
         Add(_advanced);
@@ -298,15 +345,17 @@ internal sealed class ClientCard : VerticalStack
         try
         {
             _name.Text = client.Name;
+            ProfilesLabel.Visible = client.Profiles is { Count: > 0 };
+            ProfilesLabel.Text = client.Profiles is { Count: > 0 } profiles
+                ? L10n.F(Msg.ClientsLocalProfiles, string.Join(", ", profiles)) : "";
             IdLabel.Text = L10n.F(Msg.ClientsDetailLine, L10n.T(Msg.ClientsId), HostApplication.ShortId(client.Id));
-            var desktop = client.AllApps ? L10n.T(Msg.ClientsAllApps)
-                : client.AppIds.Count > 0 ? L10n.F(Msg.ClientsAppCount, client.AppIds.Count) : L10n.T(Msg.ClientsNo);
             BadgeLabel.Text = client.AllApps ? L10n.T(Msg.ClientsAllApps)
-                : client.AppIds.Count > 0 ? L10n.F(Msg.ClientsBadgeRestricted, client.AppIds.Count)
+                : client.AppIds.Count == 1 ? L10n.F(Msg.ClientsRestrictedApp, Path.GetFileName(SettingsForm.DisplayAppId(client.AppIds[0])))
+                : client.AppIds.Count > 1 ? L10n.F(Msg.ClientsBadgeRestricted, client.AppIds.Count)
                 : client.Browser ? L10n.T(Msg.ClientsBadgeBrowserOnly) : L10n.T(Msg.ClientsNo);
+            BadgeLabel.Visible = !(client.AllApps && client.Foreground);
             var browser = L10n.T(client.Browser ? Msg.ClientsYes : Msg.ClientsNo);
             var foreground = L10n.T(client.Foreground ? Msg.ClientsYes : Msg.ClientsNo);
-            SummaryLabel.Text = L10n.F(Msg.ClientsSummary, desktop, browser, foreground);
             var canUpgrade = ClientsPane.CanUpgrade(client);
             GrantButton.Visible = canUpgrade;
             GrantButton.Text = L10n.T(state == ClientGrantState.Pending ? Msg.ClientsGrantPending : Msg.ClientsGrantAllApps);
@@ -316,6 +365,11 @@ internal sealed class ClientCard : VerticalStack
                 : canUpgrade ? "" : L10n.T(client.Browser ? Msg.ClientsBrowserOnlyHint : Msg.ClientsUnavailableHint);
             StatusLabel.Visible = StatusLabel.Text.Length > 0;
             StatusLabel.ForeColor = client.AllApps && client.Foreground ? UiStyle.Accent : UiStyle.Muted;
+            var additional = new List<string>();
+            if (client.Browser && (client.AllApps || client.AppIds.Count > 0)) additional.Add(L10n.T(Msg.ClientsBrowser));
+            if (client.Foreground) additional.Add(L10n.T(Msg.ClientsForeground));
+            _additionalAccess.Text = string.Join(" · ", additional);
+            _additionalAccess.Visible = additional.Count > 0;
             FeedbackLabel.Text = ClientsPane.Feedback(state);
             FeedbackLabel.Visible = FeedbackLabel.Text.Length > 0;
             FeedbackLabel.ForeColor = state is ClientGrantState.Failed or ClientGrantState.SaveFailed or ClientGrantState.Missing

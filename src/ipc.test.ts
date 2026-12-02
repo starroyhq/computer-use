@@ -143,12 +143,15 @@ describe.skipIf(process.platform === 'win32')('private IPC transport', () => {
     const client = new IpcClient(path);
     await expect(client.call(token, 'act', {})).rejects.toMatchObject({ code: 'unknown_outcome' });
     await expect(client.call(token, 'doctor', {})).rejects.toMatchObject({ code: 'unavailable' });
+    await expect(client.call(undefined, 'pair', {})).rejects.toMatchObject({ code: 'unknown_outcome' });
     mode = 'mismatch';
+    await expect(client.call(undefined, 'pair', {})).rejects.toMatchObject({ code: 'unknown_outcome' });
     await expect(client.call(token, 'doctor', {})).rejects.toMatchObject({ code: 'unavailable' });
   });
 
   it('reports an action that never reached the runtime as unavailable instead of an unknown outcome', async () => {
     const client = new IpcClient(join(directory, 'missing.sock'));
+    await expect(client.call(undefined, 'pair', {})).rejects.toMatchObject({ code: 'unavailable' });
     await expect(client.call(token, 'act', {})).rejects.toMatchObject({ code: 'unavailable' });
     await expect(client.call(token, 'doctor', {})).rejects.toMatchObject({ code: 'unavailable' });
   });

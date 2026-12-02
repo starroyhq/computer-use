@@ -91,6 +91,9 @@ public struct ClientRecord: Decodable, Equatable {
     public let allApps: Bool?
     public let browser: Bool?
     public let foreground: Bool?
+    /// nil 表示宿主尚未提供本机配置列表；空数组表示已检查且没有匹配的配置。
+    public let profiles: [String]?
+    public let lastUsedAt: Int64?
 
     /// 与 Agent 在 preflight/doctor 里看到的 client.shortId 相同，用来对应同名客户端；不是凭据。
     public var shortID: String { Self.shortID(id) }
@@ -100,13 +103,21 @@ public struct ClientRecord: Decodable, Equatable {
     public var hasAllAppsAccess: Bool { allApps == true && foreground == true }
     public var canGrantAllApps: Bool { hasDesktopAccess && !hasAllAppsAccess }
 
-    public init(id: String, name: String, appIds: [String]? = nil, allApps: Bool? = nil, browser: Bool? = nil, foreground: Bool? = nil) {
+    public func hasSameGrant(as other: Self) -> Bool {
+        id == other.id && name == other.name && appIds == other.appIds && allApps == other.allApps
+            && browser == other.browser && foreground == other.foreground
+    }
+
+    public init(id: String, name: String, appIds: [String]? = nil, allApps: Bool? = nil,
+                browser: Bool? = nil, foreground: Bool? = nil, profiles: [String]? = nil, lastUsedAt: Int64? = nil) {
         self.id = id
         self.name = name
         self.appIds = appIds
         self.allApps = allApps
         self.browser = browser
         self.foreground = foreground
+        self.profiles = profiles
+        self.lastUsedAt = lastUsedAt
     }
 }
 
@@ -121,6 +132,7 @@ public struct HostEvent: Decodable {
     public let sessionId: String?
     public let clientName: String?
     public let targetTitle: String?
+    public let requestedAppId: String?
     public let message: String?
     public let clients: [ClientRecord]?
     public let pid: Int?
@@ -194,7 +206,7 @@ public struct LineFramer {
 public enum HostControl {
     /// 本宿主支持、需要运行时知道的功能。运行时只向声明过的宿主发送相应的新事件，
     /// 因为 HostEvent.parse 遇到不认识的事件会让宿主停止服务。
-    public static let features = ["grant_request"]
+    public static let features = ["grant_request", "grant_request_context"]
 
     public static func encode(_ command: String, clientID: String? = nil, sessionID: String? = nil, pid: Int? = nil, allApps: Bool? = nil, requestID: String? = nil, features: [String]? = nil) throws -> Data {
         var object: [String: Any] = ["command": command]

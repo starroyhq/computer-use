@@ -77,14 +77,19 @@ export type ExecutionWarning = {
   code: 'readback_mismatch' | 'partial_input' | 'clipboard_not_restored' | 'clipboard_partial';
   message: string;
 };
+export const MAX_WINDOW_CANDIDATES = 8;
 export type BackendExecution = {
   effect: 'confirmed' | 'unconfirmed';
   warning?: ExecutionWarning;
+  /** 本次动作期间出现的同进程窗口，仅供运行时与当前授权目标核对，不表示父子关系。 */
+  newWindowIds?: string[];
+  /** 派发前校验时枚举到的同进程窗口。缺失表示没有足够可靠的基线。 */
+  previousWindowIds?: string[];
   /** 分段输入中途停下时：已完整送达的前缀字符数（按 Unicode 码位）和总字符数。 */
   progress?: { delivered: number; total: number };
 };
 /** 派发时的执行条件。budgetMs：距离动作时限还剩的毫秒数，后端可据此在分段之间提前停下。 */
-export type ActContext = { budgetMs?: number };
+export type ActContext = { budgetMs?: number; detectWindowChanges?: boolean };
 /** 文字识别结果的一行；bounds 是截图像素坐标，与该快照的坐标空间一致。 */
 export type TextLine = { text: string; bounds: Bounds };
 export interface Backend {
@@ -165,11 +170,29 @@ export type HostEvent =
   // 宿主的客户端列表：授权范围只用于展示，不含凭据。
   | {
       event: 'clients';
-      clients: Array<{ id: string; name: string; appIds: string[]; allApps?: boolean; browser: boolean; foreground: boolean }>;
+      clients: Array<{
+        id: string;
+        name: string;
+        profiles?: string[];
+        lastUsedAt?: number;
+        appIds: string[];
+        allApps?: boolean;
+        browser: boolean;
+        foreground: boolean;
+      }>;
       operation?: GrantOperation;
     }
   // Agent 请求把已有客户端升级为全应用授权；由宿主弹窗请用户确认，批准后宿主回 grant_all_apps。
-  | { event: 'grant_request'; requestId: string; clientId: string; name: string; appIds: string[]; browser: boolean }
+  | {
+      event: 'grant_request';
+      allApps?: boolean;
+      requestedAppId?: string;
+      requestId: string;
+      clientId: string;
+      name: string;
+      appIds: string[];
+      browser: boolean;
+    }
   | { event: 'ready' }
   | { event: 'control_begin' | 'control_end'; pid: number }
   | { event: 'rpc_response'; id: string; result?: unknown; error?: { code: ErrorCode; message: string } }
@@ -179,7 +202,7 @@ export type HostCommand =
   | { command: 'foreground_allow' | 'foreground_deny'; sessionId: string }
   | { command: 'revoke'; clientId: string }
   | { command: 'grant_all_apps'; clientId: string; requestId: string }
-  | { command: 'grant_deny'; clientId: string; requestId: string }
+  | { command: 'grant_allow' | 'grant_deny'; clientId: string; requestId: string }
   // 宿主启动后声明自己支持的新功能；旧宿主不发送，运行时据此不向它发出它不认识的事件。
   | { command: 'host_features'; features: string[] }
   | { command: 'pause' | 'resume' | 'stop' | 'http_enable' | 'http_disable' }

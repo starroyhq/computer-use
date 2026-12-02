@@ -1,9 +1,10 @@
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CuaBackend, connectWindowsWorker } from './backends/cua.js';
 import { BrowserBackend } from './backends/browser.js';
+import { credentialDir, dataDir } from './paths.js';
 import { Runtime } from './runtime.js';
 import { bundledMacHost, bundledWindowsHost } from './runtime-client.js';
 import { createNativeHelper, type NativeHelper } from './native-helper.js';
@@ -57,6 +58,7 @@ const desktop = values.windows
   : new CuaBackend(values['driver-socket']!, undefined, undefined, undefined, native);
 const runtime = new Runtime({
   dataDir: values['data-dir'],
+  ...(relative(dataDir, values['data-dir']) === '' ? { credentialsDir: credentialDir } : {}),
   backends: [desktop, new BrowserBackend(values['data-dir'])],
   emit,
   ...(native ? { recognizeText: (image, signal) => native.recognizeText(image, signal) } : {}),

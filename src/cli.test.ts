@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { BrowserBackend } from './backends/browser.js';
 import { Runtime } from './runtime.js';
 import { listenIpc } from './ipc.js';
-import type { Target } from './contracts.js';
+import type { Backend, Target } from './contracts.js';
 
 type CliResult = { code: number | null; stdout: string; stderr: string };
 type Observation = {
@@ -19,6 +19,7 @@ type Observation = {
 let directory: string;
 let socketPath: string;
 let runtime: Runtime;
+let backends: Backend[];
 let listener: Awaited<ReturnType<typeof listenIpc>>;
 let fixture: Server;
 let fixtureUrl: string;
@@ -30,11 +31,13 @@ beforeEach(async () => {
   directory = await mkdtemp('/tmp/cu-cli-');
   socketPath = join(directory, 'runtime.sock');
   allowDesktopPairing = false;
+  backends = [new BrowserBackend(join(directory, 'browser'))];
   runtime = new Runtime({
     dataDir: join(directory, 'runtime'),
-    backends: [new BrowserBackend(join(directory, 'browser'))],
+    backends,
     emit: event => {
-      // 此隔离运行时没有桌面后端；除显式测试配对外，只自动批准浏览器权限。
+      if (event.event === 'control_begin') void runtime.control({ command: 'control_ready', pid: event.pid });
+      // 除显式桌面测试外，此隔离运行时只批准浏览器权限。
       if (event.event === 'pair_request')
         void runtime.control({
           command:
@@ -144,6 +147,77 @@ describe.skipIf(process.platform === 'win32')('real CLI, IPC, runtime and browse
     expect(JSON.parse(ambiguous.stderr).error.code).toBe('invalid_request');
     expect(runtime.clients.clients.size).toBe(4);
   });
+
+  it('hands an exclusive CLI session from the originating window to a file picker and back', async () => {
+    const parent: Target = { id: 'desktop:42:9', kind: 'desktop', appId: 'test.picker', title: 'Upload', pid: 42, windowId: 9 };
+    const panel = { ...parent, id: 'desktop:42:10', title: 'Open', windowId: 10 };
+    let stage: 'empty' | 'choosing' | 'selected' = 'empty';
+    backends.push({
+      kind: 'desktop',
+      doctor: async () => ({ available: true, checks: [] }),
+      targets: async () => (stage === 'choosing' ? [parent, panel] : [parent]),
+      observe: async target => ({
+        target,
+        bounds: { x: 0, y: 0, width: 200, height: 100 },
+        elements: [
+          {
+            id: 'fixture-button',
+            role: 'button',
+            label: target.id === panel.id ? 'Open sample.txt' : stage === 'selected' ? 'Selected sample.txt' : 'Choose file',
+          },
+        ],
+      }),
+      validate: async () => true,
+      act: async ({ target }, action, _mode, _signal, _onDispatch, context) => {
+        expect(action).toEqual({ type: 'click', elementId: 'fixture-button' });
+        if (stage === 'empty' && target.id === parent.id) {
+          stage = 'choosing';
+          expect(context?.detectWindowChanges).toBe(true);
+          return { effect: 'unconfirmed', previousWindowIds: [parent.id] };
+        }
+        expect([stage, target.id]).toEqual(['choosing', panel.id]);
+        stage = 'selected';
+        return { effect: 'confirmed' };
+      },
+      cancel: async () => {},
+      close: async () => {},
+    });
+    allowDesktopPairing = true;
+    await command(['pair', '--app', parent.appId]);
+    const open = (targetId: string) => call<{ sessionId: string }>('session_open', { targetId });
+    const observe = (sessionId: string) => call<Observation>('observe', { sessionId, elementsOnly: true });
+    const click = async (sessionId: string, label: string) => {
+      const observation = await observe(sessionId);
+      const element = observation.elements.find(item => item.label === label);
+      expect(element).toBeDefined();
+      return call<{ state: string; requestId: string; observation?: Observation; newWindowCandidates?: Array<{ targetId: string }> }>(
+        'act',
+        {
+          sessionId,
+          snapshotId: observation.snapshotId,
+          action: { type: 'click', elementId: element!.id },
+          observe: { elementsOnly: true },
+        },
+      );
+    };
+
+    const original = await open(parent.id);
+    const result = await click(original.sessionId, 'Choose file');
+    expect(result.newWindowCandidates).toEqual([{ targetId: panel.id }]);
+    expect(result.observation?.target.id).toBe(parent.id);
+    expect(await call('action_status', { requestId: result.requestId })).not.toHaveProperty('newWindowCandidates');
+    const candidate = result.newWindowCandidates![0]!.targetId;
+    expect(await call<Target[]>('targets')).toContainEqual(panel);
+    const busy = await cli(['session_open', '--json', JSON.stringify({ targetId: candidate })]);
+    expect(JSON.parse(busy.stderr).error.code).toBe('busy');
+    await call('session_close', { sessionId: original.sessionId });
+    const picker = await open(candidate);
+    expect((await click(picker.sessionId, 'Open sample.txt')).state).toBe('executed');
+    await call('session_close', { sessionId: picker.sessionId });
+    const reopened = await open(parent.id);
+    expect((await observe(reopened.sessionId)).elements.map(element => element.label)).toContain('Selected sample.txt');
+    await call('session_close', { sessionId: reopened.sessionId });
+  }, 30_000);
 
   it('pairs privately, materializes screenshots, enters Chinese text, verifies a save and closes the session', async context => {
     if (!(await new BrowserBackend(directory).doctor()).available) context.skip();
