@@ -287,7 +287,11 @@ async function build(target) {
     const extractor = join(stage, 'extract.ps1');
     await writeFile(
       extractor,
-      'param([string]$Archive, [string]$Destination)\n$ErrorActionPreference = "Stop"\nExpand-Archive -LiteralPath $Archive -DestinationPath $Destination -Force\n',
+      `param([string]$Archive, [string]$Destination)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
+`,
     );
     await extract(nodeArchive, join(stage, 'node'), extractor);
     await extract(cuaArchive, join(stage, 'cua'), extractor);

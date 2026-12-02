@@ -69,7 +69,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (Test-Path -LiteralPath $Archive) { throw 'Refusing to replace an existing archive' }
 [IO.Compression.ZipFile]::CreateFromDirectory($Source, $Archive, [IO.Compression.CompressionLevel]::Optimal, $true)
-Expand-Archive -LiteralPath $Archive -DestinationPath $Destination
+[IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
 `);
       run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, bundle, archive, temporary]);
     }
