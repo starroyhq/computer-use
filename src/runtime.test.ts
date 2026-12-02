@@ -148,6 +148,7 @@ describe('Runtime authorization and execution', () => {
         dataDir: directory,
         credentialsDir,
         backends: [backend],
+        platform: 'darwin',
         emit: event => events.push(event),
         now: () => clock,
       });
