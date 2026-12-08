@@ -189,11 +189,17 @@ async function waitUntil(condition, timeoutMs, message) {
   }
 }
 
+function verifyInstallationRegistration(directory, version) {
+  const registration = uninstallRegistration();
+  if (!registration || normalized(registration.InstallLocation ?? '') !== normalized(directory) || registration.DisplayVersion !== version)
+    throw new Error(`The installer did not register Computer Use ${version} in ${directory}.`);
+}
+
 /**
  * 冒烟测试：静默安装到临时目录，复验安装后的组件、卸载登记与开始菜单快捷方式，再静默卸载并确认清理干净。
  * 使用固定 AppId：本机已有安装版时拒绝运行，避免替换真实安装（CI 的 runner 是一次性环境）。
  */
-export async function smokeTestInstaller(installer, target) {
+export async function smokeTestInstaller(installer, target, { previousInstaller, verifyUninstaller } = {}) {
   if (process.platform !== 'win32') throw new Error('Run the installer smoke test on Windows.');
   if (uninstallRegistration() && process.env.GITHUB_ACTIONS !== 'true')
     throw new Error('Computer Use is installed for this user; the smoke test would replace that installation.');
@@ -201,29 +207,34 @@ export async function smokeTestInstaller(installer, target) {
   const root = await mkdtemp(join(process.env.RUNNER_TEMP || tmpdir(), 'computer-use-installer-'));
   const directory = join(root, 'Computer Use');
   const shortcut = join(process.env.APPDATA ?? '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Computer Use.lnk');
+  const silentInstall = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'];
+  const uninstaller = join(directory, 'unins000.exe');
   try {
-    run(installer, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', `/DIR=${directory}`, `/LOG=${join(root, 'install.log')}`]);
+    if (previousInstaller) {
+      run(previousInstaller.path, [...silentInstall, `/DIR=${directory}`, `/LOG=${join(root, 'previous-install.log')}`]);
+      verifyInstallationRegistration(directory, previousInstaller.version);
+    }
+    // 升级时让 Inno Setup 自行沿用登记的目录。
+    const installDirectory = previousInstaller ? [] : [`/DIR=${directory}`];
+    run(installer, [...silentInstall, ...installDirectory, `/LOG=${join(root, 'install.log')}`]);
     await verifyBundle(directory, target);
-    const registration = uninstallRegistration();
-    if (
-      !registration ||
-      normalized(registration.InstallLocation ?? '') !== normalized(directory) ||
-      registration.DisplayVersion !== version
-    )
-      throw new Error('The installer did not register the expected installation for the current user.');
+    verifyInstallationRegistration(directory, version);
+    if (JSON.parse(await readFile(join(directory, 'package.json'), 'utf8')).version !== version)
+      throw new Error(`The installed bundle does not contain Computer Use ${version}.`);
+    if (verifyUninstaller) await verifyUninstaller(uninstaller);
     if (!(await exists(shortcut))) throw new Error('The installer did not create the Start menu shortcut.');
     // 没有实例在运行时，--quit 立即成功；安装和卸载程序都靠它先关闭正在运行的托盘程序。
     run(join(directory, HOST_EXE), ['--quit'], { timeout: 60_000 });
-    run(join(directory, 'unins000.exe'), ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART']);
+    run(uninstaller, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART']);
     // 卸载程序先把自己复制到临时目录再继续执行，原进程会提前返回：等到文件和登记都清除。
     await waitUntil(
-      async () =>
-        !(await exists(join(directory, HOST_EXE))) && !(await exists(join(directory, 'unins000.exe'))) && !uninstallRegistration(),
+      async () => !(await exists(join(directory, HOST_EXE))) && !(await exists(uninstaller)) && !uninstallRegistration(),
       180_000,
       'The uninstaller did not remove the installation in time.',
     );
     if (await exists(shortcut)) throw new Error('The uninstaller left the Start menu shortcut behind.');
     console.log('Installer smoke test passed: silent install, installed components, registration, shortcut, --quit and uninstall.');
+    if (previousInstaller) console.log(`In-place upgrade from ${previousInstaller.version} to ${version} passed.`);
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
   }

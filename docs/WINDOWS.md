@@ -2,7 +2,7 @@
 
 简体中文 | [English](WINDOWS.en.md) · [返回首页](../README.md)
 
-当前 `com.starroy.computeruse` 的 ARM64 本地安装包于 2026-10-10 在一台 Windows 11 ARM64 虚拟机的**交互式登录桌面**完成限定验收：一次全应用配对、两个 Fixture 的三个窗口、7 轮后台输入及暂停、恢复、紧停、重启、撤销和覆盖安装。早期 66 个 Fixture 输入用例与一次真实 Mac Codex 模型回归保留为历史记录；原生 x64 桌面未验收，完整边界见[验证记录](validation-results.md)。Computer Use 在 Windows 内运行，本机 Agent 可使用 stdio MCP；Mac 可通过 SSH 本地转发访问 Windows HTTP MCP。HTTP 只监听 Windows 的 `127.0.0.1:47631`，无需开放该端口到局域网。安装程序与便携包都未签名；UAC 安全桌面和高完整性应用不在支持范围内。
+当前 `com.starroy.computeruse` 的 ARM64 本地安装包于 2026-10-10 在一台 Windows 11 ARM64 虚拟机的**交互式登录桌面**完成限定验收：一次全应用配对、两个 Fixture 的三个窗口、7 轮后台输入及暂停、恢复、紧停、重启、撤销和覆盖安装。早期 66 个 Fixture 输入用例与一次真实 Mac Codex 模型回归保留为历史记录；原生 x64 交互桌面未验收，完整边界见[验证记录](validation-results.md)。Computer Use 在 Windows 内运行，本机 Agent 可使用 stdio MCP；Mac 可通过 SSH 本地转发访问 Windows HTTP MCP。HTTP 只监听 Windows 的 `127.0.0.1:47631`，无需开放该端口到局域网。UAC 安全桌面和高完整性应用不在支持范围内。
 
 从 v0.6.0 起，桌面兼容目标为 Windows 10 1809（build 17763）及之后版本、Windows 11，提供 x64 与 ARM64 包。安装器最低版本与 WinForms 的 `net10.0-windows10.0.17763.0` 目标对齐；**Windows 10 尚无实机验收**，安装门槛不等于桌面功能已通过测试。
 
@@ -10,13 +10,13 @@
 
 ## 安装与卸载
 
-从 [v1.1.0 Release](https://github.com/starroyhq/computer-use/releases/tag/v1.1.0) 下载对应架构的 `computer-use-1.1.0-windows-<arm64|x64>-setup.exe`。如需便携版，下载 `computer-use-1.1.0-windows-<arm64|x64>.zip`，完整解压后从目录中运行 `ComputerUse.WindowsHost.exe`；不要只复制单个 EXE。安装程序和 ZIP 各附 `.sha256` 校验文件，每个平台另附 JSON 元数据。
+从 [最新正式版](https://github.com/starroyhq/computer-use/releases/latest) 下载对应架构的 `computer-use-<版本>-windows-<arm64|x64>-setup.exe`。如需便携版，下载 `computer-use-<版本>-windows-<arm64|x64>.zip`，完整解压后从目录中运行 `ComputerUse.WindowsHost.exe`；不要只复制单个 EXE。安装程序和 ZIP 各附 `.sha256` 校验文件，每个平台另附 JSON 元数据。
 
-v0.6.0 开始提供安装程序，v0.5.0 及更早版本只提供便携包。本地 ARM64 覆盖安装已验收，但从真实发布下载到完成安装版升级的完整流程、原生 x64 安装和 SmartScreen 表现仍待验证，见[验证记录](validation-results.md#windows-安装版全应用授权与后台控制验收2026-10-10)。
+v0.6.0 开始提供安装程序，v0.5.0 及更早版本只提供便携包。v1.2.0 的发布 CI 分别在 x64 和 ARM64 上验证从 v1.1.0 安装版原位升级。交互桌面验收范围见[验证记录](validation-results.md#windows-安装版全应用授权与后台控制验收2026-10-10)。
 
 安装向导按当前用户安装，不需要管理员权限，默认位置为 `%LOCALAPPDATA%\Programs\Computer Use`；首次安装可以换目录，升级沿用原目录。向导会建立开始菜单快捷方式，桌面快捷方式可选，完成页可直接启动；静默安装不会自动运行完成页启动项。开始安装前，安装程序用 `ComputerUse.WindowsHost.exe --quit` 让当前会话里正在运行的托盘程序（安装版或便携版）停止服务并退出；v0.5.0 及更早的版本不支持 `--quit`，向导会提示先从托盘菜单退出再重试。
 
-Windows 安装器和便携包仍未签名，SmartScreen 或 Smart App Control（SAC）可能根据签名、信誉和系统策略提示或阻止运行。新版图标及按需启动不会消除这类限制；macOS 的 Developer ID、Apple 公证不提供 Windows 签名。遇到阻止时保留系统提示原文，按本机或组织策略处理，不把重新启动、关闭防护或更改 Agent 工具审批当作通用修复。
+从 v1.2.0 起，Windows 安装器和卸载器使用 Certum 签名，便携包沿用原有打包方式。SmartScreen 或 Smart App Control（SAC）仍可能根据签名、信誉和系统策略提示或阻止运行。遇到阻止时保留系统提示原文，按本机或组织策略处理，不把重新启动、关闭防护或更改 Agent 工具审批当作通用修复。
 
 在系统“设置 → 应用”中卸载。卸载程序先让托盘程序停止服务并退出，再删除安装目录和指向它的登录启动项；`%LOCALAPPDATA%\Computer Use` 里的配对凭据、设置与日志保留，不再需要时可手动删除。
 
