@@ -56,9 +56,20 @@ test('successful publication is required and only the dispatch job receives Acti
   assert.match(dispatch, /RELEASE_TAG: v\$\{\{ needs\.source\.outputs\.version \}\}/);
   assert.equal(release.match(/actions: write/g)?.length, 1);
   assert.doesNotMatch(dispatch, /COS_SECRET|contents: write/);
-  for (const workflow of [release, mirror]) {
-    assert.match(workflow, /concurrency:\n  group: official-release-publish\n  cancel-in-progress: false\n  queue: max/);
-  }
+  assert.match(release, /concurrency:\n  group: \$\{\{ inputs\.windows_signing_candidate && 'windows-signing-candidate' \|\| 'official-release-publish' \}\}\n  cancel-in-progress: false\n  queue: max/);
+  assert.match(mirror, /concurrency:\n  group: official-release-publish\n  cancel-in-progress: false\n  queue: max/);
+});
+
+test('Windows signing candidates require both architecture checks and skip publication', () => {
+  const sign = release.split('\n  sign_windows:')[1].split('\n  verify_windows:')[0];
+  const verify = release.split('\n  verify_windows:')[1].split('\n  publish:')[0];
+  const publish = release.split('\n  publish:')[1].split('\n  dispatch_mirror:')[0];
+  assert.match(sign, /runs-on: windows-2025[\s\S]*environment: certum-signing/);
+  assert.match(verify, /needs: \[source, sign_windows\]/);
+  assert.match(verify, /arch: x64\n\s+os: windows-2025\n\s+- arch: arm64\n\s+os: windows-11-arm/);
+  assert.match(publish, /needs: \[source, notarize_macos, verify_windows\]/);
+  assert.match(publish, /!inputs\.windows_signing_candidate[\s\S]*needs\.verify_windows\.result == 'success'/);
+  assert.doesNotMatch(sign + verify, /contents: write|actions: write/);
 });
 
 test('dispatch queues the exact stable tag on main and returns without polling the locked mirror', bashFixture, t => {

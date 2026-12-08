@@ -22,9 +22,14 @@ on:
         required: false
         default: false
         type: boolean
+      windows_signing_candidate:
+        description: Sign and validate both Windows installers as workflow artifacts only
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
-  group: official-release-publish
+  group: ${{ inputs.windows_signing_candidate && 'windows-signing-candidate' || 'official-release-publish' }}
   cancel-in-progress: false
   queue: max
 
@@ -46,10 +51,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       CI_RUN_ID: ${{ inputs.ci_run_id }}
+      WINDOWS_SIGNING_CANDIDATE: ${{ inputs.windows_signing_candidate && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ inputs.windows_signing_candidate && github.sha || 'main' }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
@@ -62,6 +68,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$WINDOWS_SIGNING_CANDIDATE" != true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Dispatch official releases from main.'
+            exit 1
+          fi
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || { echo 'Invalid release tag'; exit 1; }
           git rev-parse --verify "refs/tags/$RELEASE_TAG" >/dev/null
           tag_sha=$(git rev-parse "$RELEASE_TAG^{commit}")
@@ -75,15 +85,18 @@ jobs:
             echo "sha=$tag_sha"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
-          state=$(node .github/scripts/verify-release.mjs preflight "$RELEASE_TAG")
-          reuse=$(jq -r .reuse <<< "$state")
+          reuse=false
+          if [[ "$WINDOWS_SIGNING_CANDIDATE" != true ]]; then
+            state=$(node .github/scripts/verify-release.mjs preflight "$RELEASE_TAG")
+            reuse=$(jq -r .reuse <<< "$state")
+          fi
           echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
 
   notarize_macos:
     name: Sign and notarize macOS ARM64
     needs: source
     # Explicit recovery must use preserved bytes even when the read-only source token cannot see a draft.
-    if: needs.source.outputs.reuse != 'true' && !inputs.recovery_run_id
+    if: needs.source.outputs.reuse != 'true' && !inputs.recovery_run_id && !inputs.windows_signing_candidate
     runs-on: macos-15
     timeout-minutes: 75
     permissions:
@@ -128,10 +141,121 @@ jobs:
           overwrite: true
           retention-days: 14
 
+  sign_windows:
+    name: Sign Windows x64 and ARM64 installers
+    needs: source
+    if: needs.source.outputs.reuse != 'true' && !inputs.recovery_run_id
+    runs-on: windows-2025
+    environment: certum-signing
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.tools_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: release-source
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.21.0
+      - name: Download verified Windows development packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: computer-use-windows-*-${{ needs.source.outputs.sha }}
+          path: release-input
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.ci_run_id }}
+          digest-mismatch: error
+      - name: Place each package in its platform directory
+        shell: pwsh
+        run: |
+          foreach ($arch in @('x64', 'arm64')) {
+            Rename-Item -LiteralPath "release-input/computer-use-windows-$arch-$env:SOURCE_SHA" -NewName "windows-$arch"
+          }
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: ./.github/scripts/install-inno-setup.ps1
+      - name: Connect to Certum SimplySign
+        uses: dismine/windows-app-signing-setup-action@89ae3b032d4bc7a5b98d1a42a34e61ecb6faad64
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_THUMBPRINT }}
+          capture-diagnostics: "false"
+      - name: Recompile, sign and timestamp both installers and uninstallers
+        shell: pwsh
+        env:
+          CERTUM_THUMBPRINT: ${{ vars.CERTUM_THUMBPRINT }}
+          CERTUM_PUBLISHER_NAME: ${{ vars.CERTUM_PUBLISHER_NAME }}
+        run: node .github/scripts/sign-windows-release.mjs release-input release-source $env:VERSION $env:SOURCE_SHA
+      - name: Upload signed Windows packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: computer-use-windows-${{ needs.source.outputs.sha }}-certum
+          path: release-input
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  verify_windows:
+    name: Verify signed Windows ${{ matrix.arch }} installer
+    needs: [source, sign_windows]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: windows-2025
+          - arch: arm64
+            os: windows-11-arm
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      VERSION: ${{ needs.source.outputs.version }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.tools_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          path: release-source
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.21.0
+          architecture: ${{ matrix.arch }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: computer-use-windows-${{ needs.source.outputs.sha }}-certum
+          path: release-input
+          digest-mismatch: error
+      - name: Verify signature, install and uninstall on the target Windows architecture
+        shell: pwsh
+        run: node .github/scripts/verify-windows-release.mjs release-input release-source $env:VERSION $env:SOURCE_SHA $env:TARGET_ARCH
+
   publish:
     name: Verify packages and publish
-    needs: [source, notarize_macos]
-    if: always() && needs.source.result == 'success' && (needs.notarize_macos.result == 'success' || needs.notarize_macos.result == 'skipped')
+    needs: [source, notarize_macos, verify_windows]
+    if: >-
+      !cancelled() && !inputs.windows_signing_candidate && needs.source.result == 'success' &&
+      (needs.notarize_macos.result == 'success' || needs.notarize_macos.result == 'skipped') &&
+      (needs.verify_windows.result == 'success' ||
+      (needs.verify_windows.result == 'skipped' && (needs.source.outputs.reuse == 'true' || inputs.recovery_run_id)))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -140,7 +264,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      CI_RUN_ID: ${{ needs.source.outputs.ci_run_id }}
       RECOVERY_RUN_ID: ${{ inputs.recovery_run_id }}
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
       VERSION: ${{ needs.source.outputs.version }}
@@ -167,18 +290,13 @@ jobs:
       - name: Reuse this run's artifact if draft creation has not completed
         if: steps.release_state.outputs.reuse != 'true' && steps.release_state.outputs.preserved == 'true'
         run: gh run download "$GITHUB_RUN_ID" --name "$VERIFIED_ARTIFACT" --dir release-assets
-      - name: Download Windows development packages
+      - name: Download verified Windows signed packages
         if: steps.release_state.outputs.reuse != 'true' && steps.release_state.outputs.preserved != 'true'
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ needs.source.outputs.sha }}
-        run: |
-          set -euo pipefail
-          for platform in windows-arm64 windows-x64; do
-            gh run download "$CI_RUN_ID" \
-              --name "computer-use-$platform-$SOURCE_SHA" \
-              --dir "release-input/$platform"
-          done
+        uses: actions/download-artifact@v8
+        with:
+          name: computer-use-windows-${{ needs.source.outputs.sha }}-certum
+          path: release-input
+          digest-mismatch: error
       - name: Download notarized macOS package
         if: steps.release_state.outputs.reuse != 'true' && steps.release_state.outputs.preserved != 'true'
         uses: actions/download-artifact@v8

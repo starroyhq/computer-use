@@ -36,9 +36,17 @@ Actions 下载外层归档后，再解压其中的开发包 ZIP。macOS ZIP 使�
 
 ## 发布时的 macOS 签名与公证
 
-`Publish verified Release` 先核对版本标签与成功的 `main` CI run 指向同一提交。随后 macOS runner 从该提交重新构建，用 Developer ID Application 证书签名，将 App 送交 Apple 公证并把票据装订进 App；再用装订过的 App 生成 DMG，签名后单独公证并装订。归档脚本对原 App 和解压后的 App 分别校验代码签名、签名身份、Team ID、票据和 Gatekeeper，对 DMG 校验签名者、映像与其中 App 的票据和 Gatekeeper；只有这些检查通过才标记为 `developer-id-notarized`。Windows 发布包与安装程序仍来自核对过的 CI run。发布工作流核对三个平台共 15 个文件（每个平台 ZIP、安装包、两者的 `.sha256` 与元数据）的 SHA-256，改为正式文件名，先创建草稿、核对上传内容，再转成正式 Release。
+`Publish verified Release` 先核对版本标签与成功的 `main` CI run 指向同一提交。随后 macOS runner 从该提交重新构建，用 Developer ID Application 证书签名，将 App 送交 Apple 公证并把票据装订进 App；再用装订过的 App 生成 DMG，签名后单独公证并装订。归档脚本对原 App 和解压后的 App 分别校验代码签名、签名身份、Team ID、票据和 Gatekeeper，对 DMG 校验签名者、映像与其中 App 的票据和 Gatekeeper；只有这些检查通过才标记为 `developer-id-notarized`。发布工作流核对三个平台共 15 个文件（每个平台 ZIP、安装包、两者的 `.sha256` 与元数据）的 SHA-256，改为正式文件名，先创建草稿、核对上传内容，再转成正式 Release。
 
 仓库 Actions secrets 需要 `APPLE_CERTIFICATE`（Developer ID Application 的 PKCS#12 文件 Base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（完整证书名称）、`APPLE_TEAM_ID`、`APPLE_API_ISSUER`、`APPLE_API_KEY` 和 `APPLE_API_PRIVATE_KEY`（一次性下载的 `.p8` 全文）。私钥与证书只进入发布作业的临时文件和临时钥匙串，作业结束时清理；不要提交到仓库。缺失任何一项会令发布失败，不会降级为 ad-hoc 包。发布输入需要已有版本标签和该标签提交的成功 CI run ID；运行该工作流本身会创建并公开 Release，应只在准备发布时触发。
+
+## 发布时的 Windows 签名
+
+发布作业从同一 CI run 复用 x64 与 ARM64 便携 ZIP，在 Windows x64 runner 上重新编译安装器，由 Inno Setup 调用 SignTool 为安装器和卸载器签名并加时间戳。签名之后重新计算安装器的 SHA-256，并由各自架构的原生 Windows runner 验签和运行安装、卸载冒烟测试。
+
+`certum-signing` GitHub 环境使用 `CERTUM_USERNAME`、`CERTUM_OTP_URI` 两个 Secrets，以及 `CERTUM_THUMBPRINT`、`CERTUM_PUBLISHER_NAME` 两个 Variables。便携 ZIP 字节及外层 `signing` 状态继续沿用开发产物，安装器的签名状态记录在 `installer.authenticode`。v1.1.0 更新器可以按原文件名、大小和 SHA-256 下载新版安装器。
+
+手动运行发布工作流并勾选 **windows_signing_candidate** 可仅验证两种签名 Windows 候选包。候选只保存在 Actions，跳过 GitHub Release 与 COS 镜像发布。
 
 校验下载文件：
 
