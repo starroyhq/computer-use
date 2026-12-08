@@ -76,6 +76,32 @@ test('rejects a modified archive before moving any assets', async () => {
   }
 });
 
+test('signed Windows installers keep the portable archive and legacy download metadata', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'computer-use-certum-release-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await fixture(root);
+  const input = join(root, 'input');
+  const output = join(root, 'release');
+  const options = { requireWindowsAuthenticode: true };
+  await assert.rejects(prepareRelease(input, output, '0.2.0', commit, options), /Certum signature metadata/);
+  const authenticode = { provider: 'certum', publisher: 'Test publisher', thumbprint: 'A'.repeat(40), timestamped: true };
+  const portableBytes = new Map();
+  for (const platform of platforms.filter(name => name.startsWith('windows-'))) {
+    const base = join(input, platform, sourceBase(platform));
+    portableBytes.set(platform, await readFile(`${base}.zip`));
+    const metadata = JSON.parse(await readFile(`${base}.json`, 'utf8'));
+    await writeFile(`${base}.json`, JSON.stringify({ ...metadata, installer: { ...metadata.installer, authenticode } }));
+  }
+  await prepareRelease(input, output, '0.2.0', commit, options);
+  for (const [platform, bytes] of portableBytes) {
+    const base = join(output, `computer-use-0.2.0-${platform}`);
+    const metadata = JSON.parse(await readFile(`${base}.json`, 'utf8'));
+    assert.deepEqual(await readFile(`${base}.zip`), bytes);
+    assert.equal(metadata.signing, 'unsigned');
+    assert.deepEqual(metadata.installer.authenticode, authenticode);
+  }
+});
+
 test('rejects a modified installer before moving any assets', async () => {
   const root = await mkdtemp(join(tmpdir(), 'computer-use-release-'));
   try {

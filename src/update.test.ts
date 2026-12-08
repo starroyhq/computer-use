@@ -550,7 +550,12 @@ describe('COS release fallback', () => {
     expect(requests.filter(path => path === `/downloads/v0.5.0/${dmgName}`)).toHaveLength(1);
   });
 
-  it.each(['windows-arm64', 'windows-x64'] as const)('downloads and verifies the mirrored %s installer', async platform => {
+  it.each([
+    ['windows-arm64', false],
+    ['windows-x64', false],
+    ['windows-arm64', true],
+    ['windows-x64', true],
+  ] as const)('downloads and verifies the mirrored %s installer (Authenticode metadata: %s)', async (platform, signed) => {
     const archive = `computer-use-0.5.0-${platform}.zip`;
     const installer = `computer-use-0.5.0-${platform}-setup.exe`;
     files = new Map([
@@ -566,7 +571,14 @@ describe('COS release fallback', () => {
             archive,
             signing: 'unsigned',
             notarization: undefined,
-            installer: { name: installer, bytes: installerBytes.length, sha256: sha256(installerBytes) },
+            installer: {
+              name: installer,
+              bytes: installerBytes.length,
+              sha256: sha256(installerBytes),
+              ...(signed
+                ? { authenticode: { provider: 'certum', publisher: 'Example', thumbprint: 'A'.repeat(40), timestamped: true } }
+                : {}),
+            },
           }),
         ),
       ],
