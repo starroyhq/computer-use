@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      website_only:
+        description: Retry the website deployment for the current verified COS tag
+        required: false
+        default: false
+        type: boolean
 
 # Shared with release.yml: a backfill and a fresh release must never race latest.json.
 concurrency:
@@ -23,6 +28,7 @@ concurrency:
 jobs:
   mirror:
     name: Verify published bytes and mirror
+    if: ${{ !inputs.website_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -93,3 +99,25 @@ jobs:
           COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
           COS_SDK_DIRECTORY: .github/cos
         run: node .github/scripts/publish-mirror.mjs promote mirror-assets
+
+  deploy_website:
+    name: Update website download links
+    needs: mirror
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.mirror.result == 'success' || inputs.website_only) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    environment: website-deployment
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.21.0
+      - name: Request EdgeOne build and verify the public download pages
+        env:
+          EDGEONE_WEBSITE_DEPLOY_HOOK: ${{ secrets.EDGEONE_WEBSITE_DEPLOY_HOOK }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: node .github/scripts/deploy-website.mjs
