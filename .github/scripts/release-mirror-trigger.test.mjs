@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { deployWebsite } from './deploy-website.mjs';
+import { mirrorBase, releaseNames, repository } from './release-manifest.mjs';
 
 const normalizeNewlines = text => text.replace(/\r\n/g, '\n');
 const release = normalizeNewlines(readFileSync(new URL('../workflows/release.yml', import.meta.url), 'utf8'));
@@ -109,4 +111,86 @@ test('dispatch API failures fail the job without claiming COS was queued or veri
   assert.equal(result.status, 23);
   assert.equal(result.calls.length, 1);
   assert.equal(result.summary, '');
+});
+
+test('website deployment follows mirror success on main with its own environment and read-only token', () => {
+  const [publish, deploy] = mirror.split('\n  deploy_website:\n');
+  assert.match(publish, /promote mirror-assets/);
+  assert.doesNotMatch(publish, /EDGEONE_WEBSITE_DEPLOY_HOOK/);
+  assert.match(deploy, /needs: mirror/);
+  assert.match(deploy, /!cancelled\(\) && github\.ref == 'refs\/heads\/main' && \(needs\.mirror\.result == 'success' \|\| inputs\.website_only\)/);
+  assert.match(deploy, /permissions:\n      contents: read\n    environment: website-deployment/);
+  assert.match(deploy, /EDGEONE_WEBSITE_DEPLOY_HOOK: \$\{\{ secrets\.EDGEONE_WEBSITE_DEPLOY_HOOK \}\}/);
+  assert.match(publish, /mirror:\n    name: Verify published bytes and mirror\n    if: \$\{\{ !inputs\.website_only \}\}/);
+});
+
+const version = '1.2.0';
+const tag = `v${version}`;
+const hook = 'https://edgeone.example/deploy/test-only';
+const names = releaseNames(version);
+const manifest = {
+  schemaVersion: 1, repository, version, tag, commit: 'a'.repeat(40), publishedAt: '2026-12-08T15:51:07Z',
+  assets: [...names, 'SKILL.md', 'LICENSE.md', 'release-notes.md']
+    .map(name => ({ name, bytes: 1, sha256: 'b'.repeat(64) })),
+};
+const validPage = [
+  `https://github.com/${repository}/releases/download/${tag}`,
+  `${mirrorBase}/releases/${tag}`,
+].flatMap(source => names.filter(name => !name.endsWith('.json'))
+  .map(name => `<a href="${source}/${name}">Download</a>`)).join('');
+
+function websiteFixture({ publishedPage = () => '', index = manifest, post } = {}) {
+  const calls = [];
+  let requested = false;
+  return {
+    calls,
+    fetcher(url, init) {
+      assert.equal(init.redirect, 'error');
+      url = String(url);
+      calls.push([url, init.method]);
+      if (url === `${mirrorBase}/latest.json`) return Response.json(index);
+      if (url === hook) {
+        assert.equal(init.method, 'POST');
+        requested = true;
+        return post ? post() : new Response(null, { status: 202 });
+      }
+      assert.match(url, /^https:\/\/computer-use\.starroy\.com\/(zh|zh-hant|en|ja)\/download$/);
+      return new Response(publishedPage(url, requested));
+    },
+  };
+}
+
+test('website deployment requires the exact promoted COS index and performs no writes for a mismatched tag', async () => {
+  const fixture = websiteFixture();
+  await assert.rejects(deployWebsite('v1.1.0', hook, fixture), /COS currently serves v1\.2\.0/);
+  assert.deepEqual(fixture.calls, [[`${mirrorBase}/latest.json`, undefined]]);
+});
+
+test('a live release skips the hook and a stale release must converge in all four locales', async () => {
+  const live = websiteFixture({ publishedPage: () => validPage });
+  assert.equal(await deployWebsite(tag, hook, live), false);
+  assert.equal(live.calls.length, 5);
+  let attempts = 0;
+  const mixedPage = validPage + validPage.replaceAll(tag, 'v1.1.0');
+  const fixture = websiteFixture({
+    publishedPage(url, requested) {
+      if (!requested) return '';
+      return url.endsWith('/ja/download') && attempts === 1 ? mixedPage : validPage;
+    },
+  });
+  assert.equal(await deployWebsite(tag, hook, { ...fixture, wait: async () => { attempts += 1; } }), true);
+  assert.equal(attempts, 2);
+  assert.deepEqual(fixture.calls.filter(([, method]) => method === 'POST'), [[hook, 'POST']]);
+});
+
+test('an invalid hook, a failed request and an accepted deployment with stale pages are reported separately', async () => {
+  const fixture = websiteFixture();
+  await assert.rejects(deployWebsite(tag, 'http://edgeone.example/deploy', fixture), /Set EDGEONE_WEBSITE_DEPLOY_HOOK/);
+  assert.equal(fixture.calls.length, 5);
+  const disconnected = websiteFixture({ post() { throw new Error(hook); } });
+  await assert.rejects(deployWebsite(tag, hook, disconnected), { message: 'The EdgeOne deploy hook could not be reached.' });
+  const forbidden = websiteFixture({ post: () => new Response(hook, { status: 403 }) });
+  await assert.rejects(deployWebsite(tag, hook, forbidden), { message: 'The EdgeOne deploy hook rejected the request (HTTP 403).' });
+  await assert.rejects(deployWebsite(tag, hook, { ...fixture, wait: async () => {} }), /did not converge to v1\.2\.0/);
+  assert.deepEqual(fixture.calls.filter(([, method]) => method === 'POST'), [[hook, 'POST']]);
 });

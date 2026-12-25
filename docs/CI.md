@@ -48,6 +48,14 @@ Actions 下载外层归档后，再解压其中的开发包 ZIP。macOS ZIP 使�
 
 手动运行发布工作流并勾选 **windows_signing_candidate** 可仅验证两种签名 Windows 候选包。候选只保存在 Actions，跳过 GitHub Release 与 COS 镜像发布。
 
+## COS 同步与官网更新
+
+正式 Release 发布后会触发 `Mirror published Release`。镜像在校验公开下载文件后更新 COS 的 `latest.json`，随后请求 EdgeOne 构建产品官网。官网独立校验发布文件并生成四种语言的静态下载页。Actions 核对线上 GitHub 和 COS 链接全部指向同一正式版本后，标记官网更新成功。
+
+首次配置时，在 EdgeOne 的 Computer Use 项目中为官网仓库的 `main` 分支创建部署 Webhook。将地址保存为主仓库 GitHub Actions 环境 `website-deployment` 的机密 `EDGEONE_WEBSITE_DEPLOY_HOOK`，并把该环境限制为 `main` 分支。官网仓库使用 `edgeone.json` 中的构建配置。
+
+如果 COS 已更新而官网构建失败，查看 EdgeOne 构建日志。修复后在主仓库的 `main` 手动运行 `Mirror published Release`，填写当前 COS 版本并勾选 **website_only**，只重试官网更新。
+
 校验下载文件：
 
 ```sh
