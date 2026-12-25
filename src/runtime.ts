@@ -1102,7 +1102,7 @@ export class Runtime implements RpcService {
           methods: descriptions,
           desktop: {
             driver: 'cua-driver',
-            version: '0.71.1',
+            version: '0.86.0',
             coordinateSpace: 'snapshot-image-pixels',
             drag: 'two-endpoint straight gesture',
             scroll: 'direction + line/page units',

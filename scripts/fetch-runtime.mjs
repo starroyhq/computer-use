@@ -16,11 +16,11 @@ export const RUNTIMES = Object.freeze({
     sha256: 'bed7eea5325e1108f32ce5228ddd6a5f0f08a499ee42aa7442aea583702f6057',
   },
   cua: {
-    version: '0.71.1',
-    filename: 'cua-driver-rs-0.71.1-darwin-universal-binary.tar.gz',
-    baseUrl: 'https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.71.1',
+    version: '0.86.0',
+    filename: 'cua-driver-rs-0.86.0-darwin-universal-binary.tar.gz',
+    baseUrl: 'https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.86.0',
     checksumFile: 'checksums.txt',
-    sha256: '06107479f23cd9cf868d285833496173ef582db2d7fa64c71fb8302d5a8273c4',
+    sha256: 'f9dbfea98afb8c8dc15f2e3e4bb89b0eedcc1a55219f74e93090c773b8d85c3f',
   },
 });
 
@@ -72,8 +72,8 @@ export async function fetchRuntimes() {
     console.log(`Verified ${name} ${runtime.version} SHA-256.`);
     result[name] = archive;
   }
-  const license = join(cache, 'cua-0.71.1-LICENSE.md');
-  if (!(await exists(license))) await download('https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.71.1/LICENSE.md', license);
+  const license = join(cache, 'cua-0.86.0-LICENSE.md');
+  if (!(await exists(license))) await download('https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.86.0/LICENSE.md', license);
   if ((await sha256(license)) !== 'c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9')
     throw new Error('Cua license checksum mismatch.');
   result.cuaLicense = license;

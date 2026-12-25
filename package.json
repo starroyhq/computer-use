@@ -1,6 +1,6 @@
 {
   "name": "computer-use",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Local, agent-independent computer use for macOS and Windows",
   "license": "MIT",
@@ -32,7 +32,7 @@
   "dependencies": {
     "@modelcontextprotocol/node": "2.1.1",
     "@modelcontextprotocol/server": "2.3.1",
-    "@trycua/cua-driver": "0.71.1",
+    "@trycua/cua-driver": "0.86.0",
     "playwright": "1.63.0",
     "zod": "4"
   },

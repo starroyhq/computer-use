@@ -45,7 +45,7 @@ ARM64 改用 `--arch arm64` 和 `Computer Use Windows ARM64` 目录。 / For ARM
 固定组件：
 
 - [Node.js 24.21.0 官方校验文件](https://nodejs.org/dist/v24.21.0/SHASUMS256.txt)，arm64 包 SHA-256：`bed7eea5325e1108f32ce5228ddd6a5f0f08a499ee42aa7442aea583702f6057`。
-- [Cua Driver 0.71.1 官方校验文件](https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.71.1/checksums.txt)，universal 裸二进制包 SHA-256：`06107479f23cd9cf868d285833496173ef582db2d7fa64c71fb8302d5a8273c4`。
+- [Cua Driver 0.86.0 官方校验文件](https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.86.0/checksums.txt)，universal 裸二进制包 SHA-256：`f9dbfea98afb8c8dc15f2e3e4bb89b0eedcc1a55219f74e93090c773b8d85c3f`。
 
 `node scripts/fetch-runtime.mjs` 仅下载至 `.cache/runtime-downloads`，同时比对官方清单与脚本内固定哈希；已有缓存仍重新计算哈希。不会执行远程安装脚本或安装至系统目录。
 
@@ -68,7 +68,7 @@ node scripts/package-app.mjs --verify-only
 
 在 Windows 11 上准备 .NET 10 SDK、Node 24+ 与 pnpm 10，运行 `node scripts/package-windows.mjs --arch arm64` 或 `--arch x64`。ARM64 主机也可交叉打包 x64；x64 主机只构建 x64。省略 `--arch` 时使用当前 Node 架构；`--verify-only` 可重验所选架构的包。产物分别为 `artifacts/Computer Use Windows ARM64/` 和 `artifacts/Computer Use Windows x64/`，归属标记独立，互不覆盖。脚本不会触碰 macOS App。
 
-固定组件来自官方校验文件：ARM64 使用 Node.js 24.21.0 `node-v24.21.0-win-arm64.zip`（SHA-256 `8779b1bde1d39f8d420e3b57aa657b39891af434d3de44a919044cec06785921`）及 Cua Driver 0.71.1 `cua-driver-rs-0.71.1-windows-arm64-binary.zip`（`6c9b544171c09f50ddb4909dd0a138a84dc2d01fec0c103ad14aaf7853e16f23`）；x64 使用 `node-v24.21.0-win-x64.zip`（`158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541`）及 `cua-driver-rs-0.71.1-windows-x86_64-binary.zip`（`e588382f657eb35c76fa036ef13f6d24e47d254772a31b3b7e78c36e9fb6fe26`）。缓存包每次重算哈希，生产依赖在隔离目录由锁文件安装，Windows 托盘按所选 RID 自包含发布。产物保留 Node、Cua、.NET 与项目许可证；验证检查关键 PE 架构、Node 与驱动版本、CLI 帮助及 Cua 原生 SDK 实际加载，不自动操作桌面。ARM64 已完成桌面验证，x64 仍需在 Win11 x64 上实测；具体启动和 Mac SSH/MCP 接入见 [Windows 说明](../docs/WINDOWS.md)。
+固定组件来自官方校验文件：ARM64 使用 Node.js 24.21.0 `node-v24.21.0-win-arm64.zip`（SHA-256 `8779b1bde1d39f8d420e3b57aa657b39891af434d3de44a919044cec06785921`）及 Cua Driver 0.86.0 `cua-driver-rs-0.86.0-windows-arm64-binary.zip`（`f60a449a8c7791121a8b481a95d83299a314cff5da688bb2bff0dc72975a8af7`）；x64 使用 `node-v24.21.0-win-x64.zip`（`158f7685b44de51f6c0df1d153526cbcd3e1bc739a8dfc607721cef75de9e541`）及 `cua-driver-rs-0.86.0-windows-x86_64-binary.zip`（`f40bbc4763a54d5d490e80fd62fd775010c531621efe3be107e04d03a79a17cd`）。缓存包每次重算哈希，生产依赖在隔离目录由锁文件安装，Windows 托盘按所选 RID 自包含发布。产物保留 Node、Cua、.NET 与项目许可证；验证检查关键 PE 架构、Node 与驱动版本、CLI 帮助及 Cua 原生 SDK 实际加载，不自动操作桌面。ARM64 已完成桌面验证，x64 仍需在 Win11 x64 上实测；具体启动和 Mac SSH/MCP 接入见 [Windows 说明](../docs/WINDOWS.md)。
 
 ## 安装包：macOS DMG 与 Windows 安装程序
 
