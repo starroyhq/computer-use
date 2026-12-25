@@ -12,6 +12,7 @@ on:
       - NOTICE
       - THIRD_PARTY_NOTICES.md
       - .github/workflows/npm.yml
+      - .github/workflows/mirror-release.yml
       - .github/scripts/npm-release*
   push:
     branches: [main]
@@ -25,6 +26,7 @@ on:
       - NOTICE
       - THIRD_PARTY_NOTICES.md
       - .github/workflows/npm.yml
+      - .github/workflows/mirror-release.yml
       - .github/scripts/npm-release*
   workflow_dispatch:
     inputs:
