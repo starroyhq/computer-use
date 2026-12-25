@@ -35,7 +35,7 @@ export type CuaConnection = Pick<
 >;
 type State = { snapshot: WindowStateOutput; session: string; consumed: boolean };
 type AppList = Awaited<ReturnType<CuaConnection['listApps']>>['apps'];
-const VERSION = '0.71.1';
+const VERSION = '0.86.0';
 // 本 App 自身（菜单栏应用）。驱动 0.37.0 的 list_apps 开始把运行中的菜单栏应用列为 running，
 // 本 App 的设置和批准窗口不能因此成为桌面目标。
 const HOST_BUNDLE_ID = 'com.starroy.computeruse';
@@ -471,7 +471,7 @@ function observedElements(elements: WindowElement[], pixels?: { window: Bounds; 
 }
 
 // Cua Driver 0.28.2 的 macOS 坐标滚轮路径方向与请求相反，且与系统"自然滚动"设置无关
-// （开启、关闭两种设置下均实测反向），派发前需交换方向。0.71.1 的滚轮路径仍使用相同的方向符号。
+// （开启、关闭两种设置下均实测反向），派发前需交换方向。当前驱动的滚轮路径仍使用相同的方向符号。
 const reversed = { up: 'down', down: 'up', left: 'right', right: 'left' } as const;
 
 // 驱动 0.35.2 起，Electron 窗口的后台滚动不再发滚轮事件，改走辅助功能，按请求的方向显示更多内容：方向不能交换。
@@ -545,7 +545,6 @@ export async function connectWindowsWorker(binaryPath: string): Promise<CuaConne
       binaryPath,
       hostBundleId: 'com.starroy.computeruse',
       configuredDriver: ConfiguredDriverOptions.create({
-        claudeCodeCompatibility: false,
         authorization: RuntimeAuthorizationOptions.create({
           allowedModes: [SessionPermissionMode.Standard],
           compatibilityMode: SessionPermissionMode.Standard,

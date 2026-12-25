@@ -29,7 +29,7 @@ function fixture() {
   };
   const client = {
     metadata: vi.fn<CuaConnection['metadata']>(async () => ({
-      driverVersion: '0.71.1',
+      driverVersion: '0.86.0',
       contractVersion: '0.9.0',
       toolsListSchemaVersion: '1',
       capabilityVersion: '1',
